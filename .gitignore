@@ -7,6 +7,7 @@ __pycache__/
 backend/.coverage
 coverage.xml
 dist/
+frontend/node_modules/
 build/
 *.egg-info/
 test-results/

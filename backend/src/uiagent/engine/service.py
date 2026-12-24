@@ -4,12 +4,15 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from time import monotonic
 from typing import Any, Protocol
 from uuid import UUID, uuid4, uuid5
 
 import cv2
+import numpy as np
 
-from ..engine.frames import FrameStore
+from ..engine.frames import Frame, FrameStore
 from ..engine.queues import AggregateBatch, DataQueue, QueueCoordinator, QueueFullError
 from ..schemes.parser import Scheme
 from ..state import FlowState, RunContext, RunState
@@ -45,6 +48,10 @@ class FlowRuntime:
     step_retained_frame_ids: set[str] = field(default_factory=set)
 
 
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
 def _json_value(value: object) -> object:
     if isinstance(value, PortValue):
         return _json_value(value.value)
@@ -75,6 +82,7 @@ class EngineService:
         frame_store: FrameStore,
         publish: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         tcp: TcpTransport | None = None,
+        frame_seq: int = 0,
     ) -> None:
         cv2.setNumThreads(1)
         self.executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="uiagent-cv")
@@ -103,10 +111,27 @@ class EngineService:
         self._global_lock = asyncio.Lock()
         self.aggregate_lock = asyncio.Lock()
         self._run_count = 0
+        self._frame_seq = frame_seq
+        self._closed = False
+        self._series: list[dict[str, Any]] = []
+        self._rows: list[dict[str, Any]] = []
+        self._comm_logs: list[dict[str, Any]] = []
+        self._stats_total = 0
+        self._stats_ok = 0
+        self._stats_ng = 0
         self._batch_results: dict[str, dict[str, Any]] = {}
         self._communication_retry: dict[str, dict[str, Any]] = {}
         required = tuple(str(uuid5(scheme_uuid, "queue/" + str(queue["id"]))) for queue in scheme.project.get("dataQueues", []))
         self.coordinator = QueueCoordinator(self.queues, required, self.stats_epoch) if required else None
+
+    def close(self) -> None:
+        """Release resources owned by a replaced engine instance."""
+        self._closed = True
+        self.executor.shutdown(wait=False)
+
+    @property
+    def frame_seq(self) -> int:
+        return self._frame_seq
 
     def _flow(self, flow_id: str) -> tuple[dict[str, Any], FlowRuntime]:
         for flow in self.scheme.flows:
@@ -120,6 +145,8 @@ class EngineService:
         return event
 
     async def _publish(self, payload: dict[str, Any]) -> None:
+        if self._closed:
+            return
         event = self._event({"seq": len(self.events) + 1, **payload})
         if self.publish:
             await self.publish(event)
@@ -131,6 +158,117 @@ class EngineService:
             if isinstance(source_client_id, str) and source_client_id and self.tcp is not None and self.tcp.is_connected(source_client_id):
                 return source_client_id, False
         return None, True
+
+    async def _publish_frame(
+        self,
+        *,
+        flow_id: str,
+        run_id: str,
+        frame: Frame,
+        preview: bool,
+        overlays: list[dict[str, Any]],
+        region_count: int,
+        ok_ng: bool,
+    ) -> None:
+        self._frame_seq += 1
+        height, width = int(frame.image.shape[0]), int(frame.image.shape[1])
+        updated_at = _utc_now()
+        await self._publish(
+            {
+                "type": "frame.updated",
+                "flowId": flow_id,
+                "runId": run_id,
+                "frameSeq": self._frame_seq,
+                "frameId": frame.frame_id,
+                "preview": preview,
+                "source": frame.source,
+                "dataModel": {
+                    "flowId": flow_id,
+                    "frameSeq": self._frame_seq,
+                    "frameId": frame.frame_id,
+                    "imageUrl": f"/api/v1/frames/{frame.frame_id}",
+                    "width": width,
+                    "height": height,
+                    "overlays": overlays,
+                    "regionCount": region_count,
+                    "okNg": ok_ng,
+                    "unknown": False,
+                    "updatedAt": updated_at,
+                    "runId": run_id,
+                    "source": frame.source,
+                },
+            }
+        )
+
+    async def _statistics_event(self, flow_id: str | None = None) -> dict[str, Any]:
+        vars_snapshot = await self.variables.snapshot()
+        raw_total = vars_snapshot.get("ProductTotal")
+        raw_ok = vars_snapshot.get("ProductOK")
+        if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool):
+            total = int(raw_total)
+            ok = int(raw_ok) if isinstance(raw_ok, (int, float)) and not isinstance(raw_ok, bool) else 0
+            ng = max(0, total - ok)
+        else:
+            total, ok, ng = self._stats_total, self._stats_ok, self._stats_ng
+        rate = round(ok * 100.0 / total, 1) if total > 0 else 0.0
+        series_payload = (
+            [{"name": "区域数", "color": "#40d6c1", "points": [{"x": pt["x"], "y": pt["y"]} for pt in self._series]}]
+            if self._series
+            else []
+        )
+        payload: dict[str, Any] = {
+            "type": "statistics.updated",
+            "statsEpoch": self.stats_epoch,
+            "total": total,
+            "ok": ok,
+            "ng": ng,
+            "rate": rate,
+            "series": series_payload,
+            "rows": list(self._rows),
+            "variables": vars_snapshot,
+        }
+        if flow_id is not None:
+            payload["flowId"] = flow_id
+        return payload
+
+    async def record_communication_event(
+        self,
+        *,
+        direction: str,
+        outcome: str,
+        text: str = "",
+        flow_id: str | None = None,
+        run_id: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        ts = _utc_now()
+        entry = {
+            "id": f"{ts[11:23]}-{len(self._comm_logs) + 1}",
+            "direction": direction,
+            "outcome": outcome,
+            "text": text.strip()[:160],
+        }
+        self._comm_logs.insert(0, entry)
+        del self._comm_logs[100:]
+        status = "connected" if outcome in {"sent", "matched", "resent"} else "error" if outcome == "retry" else "listening"
+        event: dict[str, Any] = {
+            "type": "communication.event",
+            "direction": direction,
+            "outcome": outcome,
+            "text": text,
+            "status": status,
+            "pending": len(self._communication_retry),
+            "lastEventAt": ts,
+            "log": entry,
+            "logs": list(self._comm_logs),
+        }
+        if flow_id is not None:
+            event["flowId"] = flow_id
+        if run_id is not None:
+            event["runId"] = run_id
+        if extra:
+            event.update(extra)
+        await self._publish(event)
 
     async def trigger(
         self,
@@ -144,6 +282,8 @@ class EngineService:
         aggregate_batch: AggregateBatch | None = None,
         _resume: bool = False,
     ) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError("ENGINE_REPLACED")
         flow, runtime = self._flow(flow_id)
         run_stats_epoch = self.stats_epoch
         if (not preview and runtime.pending >= 32) or self._run_count >= 128:
@@ -191,14 +331,16 @@ class EngineService:
             async with runtime.lock:
                 return await execute_run()
         except QueueFullError as exc:
-            runtime.state = FlowState.ERROR
-            runtime.last_error = QueueFullError.code
-            await self._publish({"type": "engine.state", "flowId": str(flow["id"]), "runId": run_id, "state": "Error", "errorCode": QueueFullError.code})
+            if not preview:
+                runtime.state = FlowState.ERROR
+                runtime.last_error = QueueFullError.code
+                await self._publish({"type": "engine.state", "flowId": str(flow["id"]), "runId": run_id, "state": "Error", "errorCode": QueueFullError.code})
             return {"runId": run_id, "flowId": str(flow["id"]), "state": "Error", "errorCode": QueueFullError.code, "error": str(exc)}
         except ValueError as exc:
-            runtime.state = FlowState.ERROR
-            runtime.last_error = str(exc)
-            await self._publish({"type": "engine.state", "flowId": str(flow["id"]), "runId": run_id, "state": "Error", "errorCode": "EFFECT_ERROR"})
+            if not preview:
+                runtime.state = FlowState.ERROR
+                runtime.last_error = str(exc)
+                await self._publish({"type": "engine.state", "flowId": str(flow["id"]), "runId": run_id, "state": "Error", "errorCode": "EFFECT_ERROR"})
             return {"runId": run_id, "flowId": str(flow["id"]), "state": "Error", "errorCode": "EFFECT_ERROR", "error": str(exc)}
         except TimeoutError:
             if not preview:
@@ -227,6 +369,7 @@ class EngineService:
         run_stats_epoch: int,
         resume: bool,
     ) -> dict[str, Any]:
+        flow_id = str(flow["id"])
         node_by_id = {str(node["id"]): node for node in flow.get("nodes", [])}
         order = topological_order(flow.get("nodes", []), flow.get("executionConnections", []), flow.get("inputSubscriptions", []))
         subscriptions = flow.get("inputSubscriptions", [])
@@ -242,11 +385,20 @@ class EngineService:
         all_effects: list[Mapping[str, object]] = []
         frame_id: str | None = None
         last_outputs: dict[str, PortValue] = {}
+        source_image: np.ndarray | None = None
+        source_origin = "synthetic"
+        last_image: np.ndarray | None = None
+        last_image_source = "synthetic"
+        final_overlays: list[dict[str, Any]] = []
+        final_region_count = 0
+        final_ok_ng = True
+        has_inspection_result = False
         selected_order = order[runtime.cursor : runtime.cursor + 1] if single_step else order[runtime.cursor :] if resuming else order
         for node_id in selected_order:
             if runtime.epoch != epoch:
-                return {"runId": run_id, "flowId": str(flow["id"]), "state": "Error", "errorCode": "STOPPED"}
+                return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "STOPPED"}
             node = node_by_id[node_id]
+            op_id = str(node["operator"]["id"])
             params = {key: wrapped.get("value") if isinstance(wrapped, Mapping) else wrapped for key, wrapped in node.get("parameters", {}).items()}
             node_inputs: dict[str, PortValue] = {key: PortValue.of(value) for key, value in inputs.get(node_id, {}).items()}
             for sub in subscriptions:
@@ -256,8 +408,8 @@ class EngineService:
                 if key in outputs:
                     node_inputs[str(sub["targetPortId"])] = outputs[key]
             context_payload = {**payload, "flow_name": flow.get("name", ""), "image_cursor": image_cursor_state["value"], "image_cursor_state": image_cursor_state}
-            context = RunContext(flow_id=str(flow["id"]), run_id=UUID(run_id), scheme_revision=self.scheme_revision, parameter_revision=self.parameter_revision, source_frame_id=frame_id, cycle_id=cycle_id, stats_epoch=run_stats_epoch, epoch=epoch, preview=preview, trigger_origin=trigger_origin, payload=context_payload)
-            operator = registry.get(str(node["operator"]["id"]), int(node["operator"]["contractVersion"]))
+            context = RunContext(flow_id=flow_id, run_id=UUID(run_id), scheme_revision=self.scheme_revision, parameter_revision=self.parameter_revision, source_frame_id=frame_id, cycle_id=cycle_id, stats_epoch=run_stats_epoch, epoch=epoch, preview=preview, trigger_origin=trigger_origin, payload=context_payload)
+            operator = registry.get(op_id, int(node["operator"]["contractVersion"]))
             async with self._node_slots:
                 future = asyncio.get_running_loop().run_in_executor(self.executor, operator.execute, node_inputs, OperatorParameters.model_validate(params), context)
                 try:
@@ -265,42 +417,85 @@ class EngineService:
                 except TimeoutError:
                     if not preview:
                         runtime.epoch += 1
-                    return {"runId": run_id, "flowId": str(flow["id"]), "state": "Error", "errorCode": "NODE_TIMEOUT"}
+                    return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "NODE_TIMEOUT"}
             if result.state != RunState.OK:
-                await self._publish({"type": "node.error", "flowId": str(flow["id"]), "runId": run_id, "nodeId": node_id, "error": result.error, "errorCode": result.error_code})
-                return {"runId": run_id, "flowId": str(flow["id"]), "state": "Error", "error": result.error, "errorCode": result.error_code}
+                await self._publish({"type": "node.error", "flowId": flow_id, "runId": run_id, "nodeId": node_id, "error": result.error, "errorCode": result.error_code})
+                return {"runId": run_id, "flowId": flow_id, "state": "Error", "error": result.error, "errorCode": result.error_code}
             if not preview:
                 runtime.image_cursor = image_cursor_state["value"]
             for port, value in result.outputs.items():
                 outputs[(node_id, port)] = value
                 last_outputs[port] = value
             all_effects.extend(result.effects)
+
+            # Capture structured inspection metrics and overlays without churning frame pool.
+            if "overlays" in result.outputs:
+                raw_overlays = result.outputs["overlays"].value if isinstance(result.outputs["overlays"], PortValue) else result.outputs["overlays"]
+                if isinstance(raw_overlays, list):
+                    final_overlays = [item for item in raw_overlays if isinstance(item, dict)]
+            if "region_count" in result.outputs:
+                raw_rc = result.outputs["region_count"].value if isinstance(result.outputs["region_count"], PortValue) else result.outputs["region_count"]
+                if isinstance(raw_rc, (int, float)) and not isinstance(raw_rc, bool):
+                    final_region_count = int(raw_rc)
+                    has_inspection_result = True
+            if "ok_ng" in result.outputs:
+                raw_ok = result.outputs["ok_ng"].value if isinstance(result.outputs["ok_ng"], PortValue) else result.outputs["ok_ng"]
+                if isinstance(raw_ok, bool):
+                    final_ok_ng = raw_ok
+                    has_inspection_result = True
+
             for value in result.outputs.values():
                 raw_value = value.value if isinstance(value, PortValue) else value
                 if isinstance(raw_value, ImageValue):
-                    if preview:
-                        frame = self.frame_store.add(raw_value, True, raw_value.source, str(flow["id"]))
-                        frame_id = frame.frame_id
-                    elif node["operator"]["id"] == "indusmind.image-load":
-                        frame = self.frame_store.pin_source(raw_value, str(flow["id"]), raw_value.source)
-                        frame_id = frame.frame_id
-                    else:
-                        frame = self.frame_store.add(raw_value, False, raw_value.source, str(flow["id"]))
-                        frame_id = frame.frame_id
-                    if not preview and (single_step or resuming):
-                        self.frame_store.retain(frame.frame_id)
-                        runtime.step_retained_frame_ids.add(frame.frame_id)
-                    if frame_id is not None and frame is not None:
-                        await self._publish(
-                            {
-                                "type": "frame.updated",
-                                "flowId": str(flow["id"]),
-                                "runId": run_id,
-                                "frameId": frame.frame_id,
-                                "source": frame.source,
-                            }
+                    last_image = raw_value.image
+                    last_image_source = raw_value.source
+                    if op_id == "indusmind.image-load" and not preview:
+                        source_frame = self.frame_store.pin_source(raw_value, flow_id, raw_value.source)
+                        frame_id = source_frame.frame_id
+                        source_image = raw_value.image
+                        source_origin = raw_value.source
+                        if single_step or resuming:
+                            await self._publish_frame(
+                                flow_id=flow_id,
+                                run_id=run_id,
+                                frame=source_frame,
+                                preview=False,
+                                overlays=final_overlays,
+                                region_count=final_region_count,
+                                ok_ng=final_ok_ng,
+                            )
+                    elif not preview and (single_step or resuming):
+                        step_frame = self.frame_store.add_step(raw_value, raw_value.source, flow_id)
+                        self.frame_store.retain(step_frame.frame_id)
+                        runtime.step_retained_frame_ids.add(step_frame.frame_id)
+                        frame_id = step_frame.frame_id
+                        await self._publish_frame(
+                            flow_id=flow_id,
+                            run_id=run_id,
+                            frame=step_frame,
+                            preview=False,
+                            overlays=final_overlays,
+                            region_count=final_region_count,
+                            ok_ng=final_ok_ng,
                         )
-            await self._publish({"type": "node.ok", "flowId": str(flow["id"]), "runId": run_id, "nodeId": node_id})
+                elif isinstance(raw_value, np.ndarray) and raw_value.ndim in (2, 3):
+                    last_image = raw_value
+                    if not preview and (single_step or resuming):
+                        step_frame = self.frame_store.add_step(raw_value, source_origin, flow_id)
+                        self.frame_store.retain(step_frame.frame_id)
+                        runtime.step_retained_frame_ids.add(step_frame.frame_id)
+                        frame_id = step_frame.frame_id
+                        await self._publish_frame(
+                            flow_id=flow_id,
+                            run_id=run_id,
+                            frame=step_frame,
+                            preview=False,
+                            overlays=final_overlays,
+                            region_count=final_region_count,
+                            ok_ng=final_ok_ng,
+                        )
+            await self._publish({"type": "node.ok", "flowId": flow_id, "runId": run_id, "nodeId": node_id})
+
         if single_step:
             runtime.step_outputs = dict(outputs)
             runtime.cursor += 1
@@ -314,17 +509,55 @@ class EngineService:
             runtime.step_outputs.clear()
             self._release_step_frames(runtime)
             runtime.state = FlowState.IDLE
+        else:
+            # Normal or preview run: store at most ONE final display frame and emit ONE frame.updated.
+            display_image = source_image if (source_image is not None and not preview) else last_image
+            display_source = source_origin if (source_image is not None and not preview) else last_image_source
+            if display_image is not None:
+                display_frame = self.frame_store.add(display_image, preview=preview, source=display_source, flow_id=flow_id)
+                frame_id = display_frame.frame_id
+                await self._publish_frame(
+                    flow_id=flow_id,
+                    run_id=run_id,
+                    frame=display_frame,
+                    preview=preview,
+                    overlays=final_overlays,
+                    region_count=final_region_count,
+                    ok_ng=final_ok_ng,
+                )
+
         if not preview:
+            if has_inspection_result and run_stats_epoch == self.stats_epoch:
+                async with self._global_lock:
+                    if run_stats_epoch == self.stats_epoch:
+                        self._stats_total += 1
+                        if final_ok_ng:
+                            self._stats_ok += 1
+                        else:
+                            self._stats_ng += 1
+                        self._series.append({"x": len(self._series) + 1, "y": final_region_count, "ok": final_ok_ng})
+                        if len(self._series) > 120:
+                            del self._series[:-120]
+                        self._rows.insert(
+                            0,
+                            {
+                                "id": f"{flow.get('name', flow_id[:6])}-{run_id[:6]}",
+                                "result": "OK" if final_ok_ng else "NG",
+                                "regionCount": final_region_count,
+                                "updatedAt": _utc_now(),
+                            },
+                        )
+                        del self._rows[100:]
             await self._commit_effects(
                 all_effects,
                 run_id,
-                str(flow["id"]),
+                flow_id,
                 trigger_origin,
                 aggregate_batch,
                 run_stats_epoch,
             )
-        await self._publish({"type": "engine.state", "flowId": str(flow["id"]), "runId": run_id, "state": runtime.state.value, "statsEpoch": self.stats_epoch})
-        return {"runId": run_id, "flowId": str(flow["id"]), "state": "Ok", "outputs": _json_value(last_outputs), "frameId": frame_id}
+        await self._publish({"type": "engine.state", "flowId": flow_id, "runId": run_id, "state": runtime.state.value, "statsEpoch": self.stats_epoch})
+        return {"runId": run_id, "flowId": flow_id, "state": "Ok", "outputs": _json_value(last_outputs), "frameId": frame_id}
 
     async def _commit_effects(
         self,
@@ -358,8 +591,10 @@ class EngineService:
                     except ValueError as exc:
                         raise ValueError(f"global variable {name} cannot accept {value!r}") from exc
                     variable_updates[name] = value
+
                 async def commit_variables() -> bool:
                     return await self.variables.set_many(variable_updates, epoch)
+
                 if self.coordinator is None or not await self.coordinator.complete_with(aggregate_batch, commit_variables):
                     return
             for effect in effects:
@@ -369,7 +604,19 @@ class EngineService:
                     continue
                 if effect.get("kind") == "data-queue":
                     queue_name = str(effect.get("queue", ""))
-                    queue = next((queue for queue in self.queues.values() if queue_name and (queue.queue_uuid == queue_name or queue.source_id == queue_name or queue_name == str(effect.get("destination", "")) or any(item.get("id") == queue.source_id and item.get("name") == queue_name for item in self.scheme.project.get("dataQueues", [])))), None)
+                    queue = next(
+                        (
+                            queue
+                            for queue in self.queues.values()
+                            if queue_name
+                            and (
+                                queue.queue_uuid == queue_name
+                                or queue.source_id == queue_name
+                                or any(item.get("id") == queue.source_id and item.get("name") == queue_name for item in self.scheme.project.get("dataQueues", []))
+                            )
+                        ),
+                        None,
+                    )
                     if queue is None:
                         continue
                     try:
@@ -381,9 +628,30 @@ class EngineService:
                             source_client_id=source_client if isinstance(source_client, str) else None,
                         )
                     except QueueFullError:
-                        await self._publish({"type": "queue.updated", "flowId": flow_id, "queueUuid": queue.queue_uuid, "errorCode": "QUEUE_FULL"})
+                        await self._publish(
+                            {
+                                "type": "queue.updated",
+                                "flowId": flow_id,
+                                "queueUuid": queue.queue_uuid,
+                                "depth": queue.depth(),
+                                "capacity": queue.cache_rows,
+                                "oldestWaitMs": 0,
+                                "errorCode": "QUEUE_FULL",
+                            }
+                        )
                         raise
-                    await self._publish({"type": "queue.updated", "flowId": flow_id, "queueUuid": queue.queue_uuid, "depth": queue.depth()})
+                    rows_snapshot = queue.snapshot()
+                    oldest_wait_ms = int(max(0.0, (monotonic() - rows_snapshot[0].created) * 1000)) if rows_snapshot else 0
+                    await self._publish(
+                        {
+                            "type": "queue.updated",
+                            "flowId": flow_id,
+                            "queueUuid": queue.queue_uuid,
+                            "depth": queue.depth(),
+                            "capacity": queue.cache_rows,
+                            "oldestWaitMs": oldest_wait_ms,
+                        }
+                    )
                 elif effect.get("kind") == "global-variable":
                     if aggregate_batch is not None:
                         continue
@@ -399,6 +667,7 @@ class EngineService:
                 elif effect.get("kind") == "communication-device":
                     payload = effect.get("payload", effect.get("text", ""))
                     wire_payload: str | bytes = payload if isinstance(payload, (str, bytes)) else str(payload)
+                    text_repr = wire_payload.decode("utf-8", errors="replace") if isinstance(wire_payload, bytes) else wire_payload
                     retry_id = str(uuid4())
                     source_client = effect.get("sourceClientId")
                     try:
@@ -429,7 +698,23 @@ class EngineService:
                                 "errorCode": type(exc).__name__,
                             }
                         )
-        await self._publish({"type": "stats.updated", "flowId": flow_id, "statsEpoch": self.stats_epoch, "variables": await self.variables.snapshot()})
+                        await self.record_communication_event(
+                            direction="send",
+                            outcome="retry",
+                            text=text_repr,
+                            flow_id=flow_id,
+                            run_id=run_id,
+                            extra={"retryId": retry_id, "errorCode": type(exc).__name__},
+                        )
+                    else:
+                        await self.record_communication_event(
+                            direction="send",
+                            outcome="sent",
+                            text=text_repr,
+                            flow_id=flow_id,
+                            run_id=run_id,
+                        )
+        await self._publish(await self._statistics_event(flow_id))
 
     async def stop(self, flow_id: str | None = None) -> None:
         selected = self.flows.values() if flow_id in (None, "all") else [self._flow(str(flow_id))[1]]
@@ -482,9 +767,14 @@ class EngineService:
     async def clear_stats(self) -> dict[str, Any]:
         async with self._global_lock:
             self.stats_epoch += 1
+            self._series.clear()
+            self._rows.clear()
+            self._stats_total = 0
+            self._stats_ok = 0
+            self._stats_ng = 0
             await self.variables.reset()
             cleared = await self.coordinator.clear(self.stats_epoch) if self.coordinator else 0
-        await self._publish({"type": "stats.updated", "statsEpoch": self.stats_epoch, "variables": await self.variables.snapshot()})
+        await self._publish(await self._statistics_event())
         return {"statsEpoch": self.stats_epoch, "clearedRows": cleared, "variables": await self.variables.snapshot()}
 
     async def retry_batch(self, batch_id: str) -> dict[str, Any]:
@@ -505,28 +795,29 @@ class EngineService:
                 rows[str(queue_meta["name"])] = row.value
         source_client_id, mixed_origin = self._aggregate_origin(batch)
         if mixed_origin:
-            await self._publish(
-                {
-                    "type": "communication.event",
-                    "direction": "send",
-                    "outcome": "mixed-origin",
-                    "batchId": batch.batch_id,
-                    "sourceClientIds": [row.source_client_id for row in batch.rows],
-                }
+            await self.record_communication_event(
+                direction="send",
+                outcome="mixed-origin",
+                text=f"batch:{batch.batch_id[:8]}",
+                extra={"batchId": batch.batch_id, "sourceClientIds": [row.source_client_id for row in batch.rows]},
             )
-        result = await self.trigger(
-            str(aggregate_id),
-            trigger_origin="aggregate-retry",
-            payload={
-                "queue_rows": rows,
-                "variables": await self.variables.snapshot(),
-                "batch_id": batch.batch_id,
-                "source_client_id": source_client_id,
-                "mixed_origin": mixed_origin,
-            },
-            cycle_id=batch.batch_id,
-            aggregate_batch=batch,
-        )
+        try:
+            result = await self.trigger(
+                str(aggregate_id),
+                trigger_origin="aggregate-retry",
+                payload={
+                    "queue_rows": rows,
+                    "variables": await self.variables.snapshot(),
+                    "batch_id": batch.batch_id,
+                    "source_client_id": source_client_id,
+                    "mixed_origin": mixed_origin,
+                },
+                cycle_id=batch.batch_id,
+                aggregate_batch=batch,
+            )
+        except Exception:
+            await self.coordinator.fail(batch)
+            raise
         if result.get("state") == "Ok":
             self._batch_results[batch.batch_id] = result
         else:
@@ -542,6 +833,7 @@ class EngineService:
         source_client = item.get("sourceClientId")
         payload = item.get("text", "")
         wire_payload: str | bytes = payload if isinstance(payload, (str, bytes)) else str(payload)
+        text_repr = wire_payload.decode("utf-8", errors="replace") if isinstance(wire_payload, bytes) else wire_payload
         if isinstance(source_client, str) and source_client:
             if not await self.tcp.send_to(source_client, wire_payload):
                 raise ConnectionError("source client disconnected")
@@ -550,5 +842,12 @@ class EngineService:
         self._communication_retry.pop(retry_id, None)
         await self._publish(
             {"type": "communication.retry", "flowId": item["flowId"], "retryId": retry_id, "state": "resent"}
+        )
+        await self.record_communication_event(
+            direction="send",
+            outcome="resent",
+            text=text_repr,
+            flow_id=str(item["flowId"]),
+            extra={"retryId": retry_id, "state": "resent"},
         )
         return {"retryId": retry_id, "state": "resent"}

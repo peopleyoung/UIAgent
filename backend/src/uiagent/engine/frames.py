@@ -31,6 +31,7 @@ class FrameStore:
         self.capacity = max(image_rows + 2, 12)
         self._frames: deque[Frame] = deque()
         self._source: dict[str, Frame] = {}
+        self._step_frames: dict[str, Frame] = {}
         self._refs: dict[str, int] = {}
         self._retained_frames: dict[str, Frame] = {}
         self._evicted: set[str] = set()
@@ -38,7 +39,7 @@ class FrameStore:
 
     def _check(self, image: np.ndarray) -> None:
         if int(image.nbytes) > self.MAX_FRAME_BYTES:
-            raise ValueError("frame exceeds 16 MiB")
+            raise ValueError("frame exceeds 64 MiB")
 
     def pin_source(self, image: np.ndarray | ImageValue, flow_id: str = "default", source: str = "synthetic") -> Frame:
         if isinstance(image, ImageValue):
@@ -65,6 +66,9 @@ class FrameStore:
         self._total_bytes += frame.bytes_size
         return frame
 
+    def pinned_source(self, flow_id: str) -> Frame | None:
+        return self._source.get(flow_id)
+
     def add(self, image: np.ndarray | ImageValue, preview: bool = False, source: str = "synthetic", flow_id: str | None = None) -> Frame:
         if isinstance(image, ImageValue):
             source = image.source
@@ -83,6 +87,28 @@ class FrameStore:
         self._total_bytes += frame.bytes_size
         return frame
 
+    def add_step(self, image: np.ndarray | ImageValue, source: str = "synthetic", flow_id: str | None = None) -> Frame:
+        """Short-lived intermediate operator frame for SingleStep mode only."""
+        if isinstance(image, ImageValue):
+            source = image.source
+            image = image.image
+        self._check(image)
+        frame = Frame(str(uuid4()), image.copy(), False, source, flow_id)
+        needed_bytes = max(0, self._total_bytes + frame.bytes_size - self.MAX_TOTAL_BYTES)
+        evictions = self._select_evictions(needed_bytes, 0)
+        if self._evictable_bytes(evictions) < needed_bytes:
+            raise ValueError("frame store capacity is full")
+        self._apply_evictions(evictions)
+        self._step_frames[frame.frame_id] = frame
+        self._total_bytes += frame.bytes_size
+        return frame
+
+    def release_step(self, frame_id: str) -> None:
+        frame = self._step_frames.pop(frame_id, None)
+        if frame is not None:
+            self._total_bytes = max(0, self._total_bytes - frame.bytes_size)
+            self._mark_evicted(frame_id)
+
     def retain(self, frame_id: str) -> None:
         self._refs[frame_id] = self._refs.get(frame_id, 0) + 1
 
@@ -93,8 +119,10 @@ class FrameStore:
                 self._refs.pop(frame_id)
                 retained = self._retained_frames.pop(frame_id, None)
                 if retained is not None:
-                    self._total_bytes -= retained.bytes_size
+                    self._total_bytes = max(0, self._total_bytes - retained.bytes_size)
                     self._mark_evicted(frame_id)
+        if frame_id in self._step_frames and not self._refs.get(frame_id, 0):
+            self.release_step(frame_id)
 
     def _select_evictions(self, required_bytes: int, required_frames: int) -> list[Frame]:
         if required_bytes <= 0 and required_frames <= 0:
@@ -119,7 +147,7 @@ class FrameStore:
     def _apply_evictions(self, frames: list[Frame]) -> None:
         for candidate in frames:
             self._frames.remove(candidate)
-            self._total_bytes -= candidate.bytes_size
+            self._total_bytes = max(0, self._total_bytes - candidate.bytes_size)
             self._mark_evicted(candidate.frame_id)
 
     def _mark_evicted(self, frame_id: str) -> None:
@@ -127,12 +155,22 @@ class FrameStore:
         if len(self._evicted) > 4096:
             self._evicted.pop()
 
+    def has(self, frame_id: str) -> bool:
+        if frame_id in self._step_frames or frame_id in self._retained_frames:
+            return True
+        if any(frame.frame_id == frame_id for frame in self._source.values()):
+            return True
+        return any(frame.frame_id == frame_id for frame in self._frames)
+
     def get(self, frame_id: str, flow_id: str | None = None) -> Frame:
-        if flow_id and self._source.get(flow_id, None) and self._source[flow_id].frame_id == frame_id:
+        if flow_id and self._source.get(flow_id) and self._source[flow_id].frame_id == frame_id:
             return self._source[flow_id]
         for frame in self._source.values():
             if frame.frame_id == frame_id:
                 return frame
+        step_frame = self._step_frames.get(frame_id)
+        if step_frame is not None:
+            return step_frame
         retained = self._retained_frames.get(frame_id)
         if retained is not None:
             return retained
@@ -150,5 +188,13 @@ class FrameStore:
             raise ValueError("frame encoding failed")
         return encoded.tobytes()
 
+    @property
+    def display_count(self) -> int:
+        return len(self._frames)
+
+    @property
+    def step_count(self) -> int:
+        return len(self._step_frames)
+
     def __len__(self) -> int:
-        return len(self._frames) + len(self._source)
+        return len(self._frames) + len(self._source) + len(self._step_frames)

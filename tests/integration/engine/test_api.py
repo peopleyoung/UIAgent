@@ -61,7 +61,12 @@ def test_multipart_runtime_frames_ws_stats_and_asset_errors(monkeypatch, tmp_pat
             frame = client.get(f"/api/v1/frames/{frame_id}")
             assert frame.status_code == 200 and frame.headers["content-type"] == "image/jpeg"
             assert frame.headers["x-frame-id"] == frame_id
-            ws_events = [socket.receive_json() for _ in range(4)]
+            ws_events = []
+            for _ in range(40):
+                ws_events.append(socket.receive_json())
+                types_seen = {event["type"] for event in ws_events}
+                if "engine.state" in types_seen and "frame.updated" in types_seen:
+                    break
             event_types = {event["type"] for event in ws_events}
             assert "engine.state" in event_types
             assert "frame.updated" in event_types
@@ -101,6 +106,46 @@ def test_multipart_runtime_frames_ws_stats_and_asset_errors(monkeypatch, tmp_pat
                 raise AssertionError("cross-origin websocket was accepted")
         except WebSocketDisconnect:
             pass
+
+
+def test_reimport_same_scheme_keeps_frame_sequence_monotonic_and_ws_live() -> None:
+    with TestClient(app) as client:
+        imported = client.post("/api/v1/schemes/import", files={"file": ("sample.improject", SAMPLE.read_bytes())})
+        scheme_id = imported.json()["schemeId"]
+        trigger = f"/api/v1/schemes/{scheme_id}/flows/all/trigger"
+        with client.websocket_connect(f"/ws/v1/schemes/{scheme_id}", headers={"origin": "http://localhost:8188"}) as socket:
+            socket.receive_json()
+            socket.send_json({"type": "subscribe", "topics": ["frames"]})
+            first_run = client.post(trigger, json={"scope": "all", "variant": "ok"})
+            assert first_run.status_code == 202
+            first_run_ids = {result["runId"] for result in first_run.json()["results"]}
+            first_frame = None
+            for _ in range(32):
+                event = socket.receive_json()
+                if event.get("type") == "frame.updated" and event.get("runId") in first_run_ids:
+                    first_frame = event
+                    if first_frame["frameSeq"] >= 3:
+                        break
+            assert first_frame is not None and first_frame["frameSeq"] >= 3
+            previous_seq = first_frame["frameSeq"]
+
+            repeated = client.post("/api/v1/schemes/import", files={"file": ("sample.improject", SAMPLE.read_bytes())})
+            assert repeated.status_code == 201 and repeated.json()["schemeId"] == scheme_id
+            ng_run = client.post(trigger, json={"scope": "all", "variant": "ng"})
+            assert ng_run.status_code == 202
+            ng_run_ids = {result["runId"] for result in ng_run.json()["results"]}
+            ng_frame = None
+            for _ in range(32):
+                event = socket.receive_json()
+                if event.get("type") == "frame.updated" and event.get("runId") in ng_run_ids:
+                    model = event["dataModel"]
+                    if model["okNg"] is False:
+                        ng_frame = event
+                        break
+            assert ng_frame is not None
+            assert ng_frame["frameSeq"] > previous_seq
+            assert ng_frame["dataModel"]["overlays"]
+            assert ng_frame["dataModel"]["regionCount"] == 1
 
 
 def test_tcp_four_triggers_use_runtime_and_return_origin_payload(monkeypatch) -> None:
@@ -330,8 +375,11 @@ def test_websocket_origin_requires_an_exact_loopback_host() -> None:
 
 def test_websocket_closes_with_not_found_for_unknown_scheme() -> None:
     with TestClient(app) as client:
-        with pytest.raises(WebSocketDisconnect) as disconnected, client.websocket_connect("/ws/v1/schemes/00000000-0000-4000-8000-000000000000", headers={"origin": "http://localhost"}):
-            pass
+        with (
+            client.websocket_connect("/ws/v1/schemes/00000000-0000-4000-8000-000000000000", headers={"origin": "http://localhost"}) as socket,
+            pytest.raises(WebSocketDisconnect) as disconnected,
+        ):
+            socket.receive_text()
         assert disconnected.value.code == 4404
 
 

@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "createSurface": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "surfaceId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "catalogId": {
+              "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+            },
+            "components": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              },
+              "minItems": 0,
+              "maxItems": 33
+            },
+            "dataModel": {
+              "type": "object"
+            }
+          },
+          "required": [
+            "surfaceId",
+            "catalogId",
+            "components",
+            "dataModel"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "createSurface"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "updateComponents": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "surfaceId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "components": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              },
+              "minItems": 0,
+              "maxItems": 33
+            }
+          },
+          "required": [
+            "surfaceId",
+            "components"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "updateComponents"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "updateDataModel": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "surfaceId": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^(/([^~]|~[01])*)?$"
+            },
+            "value": {}
+          },
+          "required": [
+            "surfaceId",
+            "path",
+            "value"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "updateDataModel"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "deleteSurface": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "surfaceId": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "surfaceId"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "deleteSurface"
+      ]
+    }
+  ]
+}

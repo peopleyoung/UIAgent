@@ -23,9 +23,12 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocketDisconnect
 
+from .a2ui.validator import DocumentInvalid
 from .assets.security import PathMapper, validate_image_bytes
 from .assets.uploads import decode_upload
 from .communication.tcp_server import TcpServer
+from .documents.routes import router as document_router
+from .documents.store import StoreError
 from .engine.frames import FrameStore
 from .engine.operators import registry
 from .engine.queues import DataQueue
@@ -110,7 +113,12 @@ async def _tcp_trigger(trigger: dict[str, Any], text: str) -> str | bytes | None
     cycle_id = str(uuid4()) if not target else None
     for flow in target_flows:
         await current_engine.trigger(str(flow["id"]), trigger_origin="tcp", payload={"communication_fields": fields, "communication_text": text, "source_client_id": trigger.get("_clientId"), "path_mapper": path_mapper, "variant": "ok"}, cycle_id=cycle_id)
-    await _broadcast({"type": "communication.event", "eventId": str(trigger.get("eventId", "")), "triggerIds": [str(trigger.get("id", ""))], "direction": "receive", "text": text, "outcome": "matched"})
+    await current_engine.record_communication_event(
+        direction="receive",
+        outcome="matched",
+        text=text,
+        extra={"eventId": str(trigger.get("eventId", "")), "triggerIds": [str(trigger.get("id", ""))]},
+    )
     await _maybe_aggregate()
     return None
 
@@ -143,14 +151,14 @@ async def _maybe_aggregate() -> None:
                         rows[str(item["name"])] = row.value
                 source_client_id, mixed_origin = engine._aggregate_origin(batch)
                 if mixed_origin:
-                    await engine._publish(
-                        {
-                            "type": "communication.event",
-                            "direction": "send",
-                            "outcome": "mixed-origin",
+                    await engine.record_communication_event(
+                        direction="send",
+                        outcome="mixed-origin",
+                        text=f"batch:{batch.batch_id[:8]}",
+                        extra={
                             "batchId": batch.batch_id,
                             "sourceClientIds": [row.source_client_id for row in batch.rows],
-                        }
+                        },
                     )
                 try:
                     result = await engine.trigger(
@@ -194,7 +202,18 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
             await tcp_server.stop()
 
 
-app = FastAPI(title="UIAgent M1", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="UIAgent", version="1.0.0", lifespan=lifespan)
+app.include_router(document_router(lambda sid: _current(sid).manifest(), _broadcast))
+
+
+@app.exception_handler(DocumentInvalid)
+async def document_invalid_handler(request: Request, exc: DocumentInvalid) -> JSONResponse:
+    return _error_response(request, 422, exc.code, exc.message, details=[{"code": exc.code, "path": exc.path, "message": exc.message}])
+
+
+@app.exception_handler(StoreError)
+async def document_store_error_handler(request: Request, exc: StoreError) -> JSONResponse:
+    return _error_response(request, exc.status, exc.code, exc.message)
 
 
 @app.exception_handler(APIError)
@@ -231,7 +250,7 @@ async def ready() -> dict[str, Any]:
 
 @app.post("/api/v1/schemes/import")
 async def import_route(request: Request, response: Response) -> dict[str, Any]:
-    global scheme, queues, variables, engine
+    global scheme, queues, variables, engine, frame_store
     content_type = request.headers.get("content-type", "")
     multipart = content_type.startswith("multipart/")
     try:
@@ -256,11 +275,20 @@ async def import_route(request: Request, response: Response) -> dict[str, Any]:
         scheme = imported
         scheme_uuid = UUID(scheme.scheme_id)
         queues = {}
+        max_image_rows = 10
         for item in scheme.project.get("dataQueues", []):
             queue_uuid = str(uuid5(scheme_uuid, "queue/" + str(item["id"])))
-            queues[str(item["id"])] = DataQueue(str(item["id"]), int(item.get("cacheRows", 256)), int(item.get("imageRows", 10)), queue_uuid)
+            image_rows = int(item.get("imageRows", 10))
+            max_image_rows = max(max_image_rows, image_rows)
+            queues[str(item["id"])] = DataQueue(str(item["id"]), int(item.get("cacheRows", 256)), image_rows, queue_uuid)
+        frame_store = FrameStore(image_rows=max_image_rows)
+        events.clear()
         variables = VariableStore({str(item["name"]): int(item.get("initialValue", 0)) if item.get("type") == "int" else item.get("initialValue") for item in scheme.project.get("globalVariables", [])})
-        engine = EngineService(scheme, variables, queues, frame_store, _broadcast, tcp_server)
+        previous_engine = engine
+        frame_seq = previous_engine.frame_seq if previous_engine is not None and previous_engine.scheme.scheme_id == scheme.scheme_id else 0
+        engine = EngineService(scheme, variables, queues, frame_store, _broadcast, tcp_server, frame_seq=frame_seq)
+        if previous_engine is not None:
+            previous_engine.close()
         if tcp_server:
             tcp_server.events = scheme.project.get("communicationReceiveEvents", [])
             tcp_server.triggers = scheme.project.get("communicationTriggers", [])
@@ -313,6 +341,8 @@ async def trigger(scheme_id: str, flow_id: str, body: TriggerBody | None = None)
             _raise(429, "BUSY", "trigger capacity is full")
         if isinstance(result, RuntimeError) and str(result) == "UNKNOWN_OPERATOR":
             _raise(422, "UNKNOWN_OPERATOR", "flow contains an unsupported operator")
+        if isinstance(result, RuntimeError) and str(result) == "ENGINE_REPLACED":
+            _raise(409, "ENGINE_REPLACED", "scheme engine was replaced during the request")
         if isinstance(result, Exception):
             _raise(500, "ENGINE_ERROR", str(result))
     await _maybe_aggregate()
@@ -333,6 +363,72 @@ async def _control(scheme_id: str, flow_id: str, operation: str) -> dict[str, An
         return cast(dict[str, Any], await getattr(current_engine, operation)(flow_id))
     except KeyError:
         _raise(404, "FLOW_NOT_FOUND", "flow not found")
+
+
+@app.post("/api/v1/schemes/{scheme_id}/triggers/{trigger_id}/execute", status_code=202)
+async def execute_trigger(scheme_id: str, trigger_id: str, body: TriggerBody | None = None) -> dict[str, Any]:
+    current = _current(scheme_id)
+    current_engine = engine
+    if current_engine is None:
+        _raise(503, "NOT_READY", "engine is not ready")
+    manifest_triggers = current.manifest().get("triggers", [])
+    matched = next(
+        (
+            item
+            for item in manifest_triggers
+            if str(item.get("uuid", "")).lower() == trigger_id.lower()
+            or str(item.get("sourceId", "")).lower() == trigger_id.lower()
+        ),
+        None,
+    )
+    if matched is None:
+        _raise(404, "TRIGGER_NOT_FOUND", "trigger not found")
+    flow_ids = [str(fid) for fid in matched.get("targetFlowIds", [])]
+    if not flow_ids:
+        _raise(404, "FLOW_NOT_FOUND", "trigger has no target flows")
+    request_body = body or TriggerBody()
+    cycle_id = request_body.cycleId or (str(uuid4()) if len(flow_ids) > 1 else None)
+    results = await asyncio.gather(
+        *(
+            current_engine.trigger(
+                item,
+                request_body.inputs,
+                trigger_origin="manual",
+                payload={"variant": request_body.variant, "sample_index": 0, "path_mapper": path_mapper},
+                cycle_id=cycle_id,
+                preview=request_body.preview,
+            )
+            for item in flow_ids
+        ),
+        return_exceptions=True,
+    )
+    for result in results:
+        if isinstance(result, RuntimeError) and str(result) == "BUSY":
+            _raise(429, "BUSY", "trigger capacity is full")
+        if isinstance(result, RuntimeError) and str(result) == "UNKNOWN_OPERATOR":
+            _raise(422, "UNKNOWN_OPERATOR", "flow contains an unsupported operator")
+        if isinstance(result, Exception):
+            _raise(500, "ENGINE_ERROR", str(result))
+    await _maybe_aggregate()
+    first_result = cast(dict[str, Any], results[0])
+    return {
+        "triggerId": str(matched["uuid"]),
+        "runId": first_result["runId"],
+        "flowId": first_result["flowId"] if len(results) == 1 else "all",
+        "flowIds": flow_ids,
+        "state": first_result["state"],
+        "acceptedAt": datetime.now(UTC).isoformat(),
+        "schemeRevision": 1,
+        "parameterRevision": 1,
+        "statsEpoch": current_engine.stats_epoch,
+        "frameId": first_result.get("frameId"),
+        "results": results if len(results) > 1 else None,
+    }
+
+
+@app.post("/api/v1/schemes/{scheme_id}/engine/stop")
+async def engine_stop(scheme_id: str) -> dict[str, Any]:
+    return await _control(scheme_id, "all", "stop")
 
 
 @app.post("/api/v1/schemes/{scheme_id}/flows/{flow_id}/stop")
@@ -476,7 +572,7 @@ async def get_frame(frame_id: str, request: Request) -> Response:
 
 def _origin_allowed(origin: str | None) -> bool:
     if not origin:
-        return True
+        return False
     try:
         parsed = urlsplit(origin)
         hostname = parsed.hostname
@@ -488,14 +584,28 @@ def _origin_allowed(origin: str | None) -> bool:
     return origin in allowed
 
 
+def _event_topic(event_type: str) -> str:
+    if event_type.startswith("frame."):
+        return "frames"
+    if event_type.startswith(("statistics.", "stats.")):
+        return "statistics"
+    if event_type.startswith("queue."):
+        return "queues"
+    if event_type.startswith("communication."):
+        return "communication"
+    if event_type.startswith("document."):
+        return "documents"
+    return "engine"
+
+
 async def _websocket_loop(websocket: WebSocket, scheme_id: str | None = None) -> None:
-    if scheme_id is not None and (scheme is None or scheme.scheme_id != scheme_id):
-        await websocket.close(code=4404)
-        return
     if not _origin_allowed(websocket.headers.get("origin")):
         await websocket.close(code=1008)
         return
     await websocket.accept()
+    if scheme_id is not None and (scheme is None or scheme.scheme_id != scheme_id):
+        await websocket.close(code=4404)
+        return
     subscriber: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
     _subscribers.add(subscriber)
     try:
@@ -508,11 +618,38 @@ async def _websocket_loop(websocket: WebSocket, scheme_id: str | None = None) ->
         except TimeoutError:
             await websocket.close(code=1008)
             return
-        for event in events[-1000:]:
+        raw_topics = message.get("topics")
+        subscribed_topics: set[str] | None = (
+            {str(t) for t in raw_topics if isinstance(t, str)}
+            if isinstance(raw_topics, list) and raw_topics
+            else None
+        )
+        since_seq = message.get("sinceSeq", 0)
+        if not isinstance(since_seq, int) or isinstance(since_seq, bool) or since_seq < 0:
+            since_seq = 0
+        recent = [ev for ev in events[-1000:] if int(ev.get("seq", 0)) > since_seq]
+        latest_valid_frame_seq: dict[str, int] = {}
+        for ev in recent:
+            if ev.get("type") == "frame.updated":
+                fid = str(ev.get("frameId") or "")
+                flow_key = str(ev.get("flowId") or "")
+                if fid and frame_store.has(fid):
+                    latest_valid_frame_seq[flow_key] = int(ev.get("seq", 0))
+        for event in recent:
+            ev_type = str(event.get("type") or "")
+            if subscribed_topics is not None and _event_topic(ev_type) not in subscribed_topics:
+                continue
+            if ev_type == "frame.updated":
+                flow_key = str(event.get("flowId") or "")
+                if int(event.get("seq", -1)) != latest_valid_frame_seq.get(flow_key):
+                    continue
             await websocket.send_json(event)
         while True:
             try:
                 event = await asyncio.wait_for(subscriber.get(), 30.0)
+                ev_type = str(event.get("type") or "")
+                if subscribed_topics is not None and _event_topic(ev_type) not in subscribed_topics:
+                    continue
                 if scheme_id is None or event.get("flowId") in {None, scheme_id} or scheme_id == (scheme.scheme_id if scheme else None):
                     await websocket.send_json(event)
             except TimeoutError:

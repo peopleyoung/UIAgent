@@ -324,7 +324,7 @@ def test_frame_store_enforces_total_bytes_and_preserves_retained_frames() -> Non
     with pytest.raises(ValueError, match="capacity"):
         store.add(np.ones((1, 1), np.uint8))
     assert store.get(first.frame_id) is first
-    with pytest.raises(ValueError, match="16 MiB"):
+    with pytest.raises(ValueError, match="64 MiB"):
         store.add(np.zeros((5, 5), np.uint8))
 
 

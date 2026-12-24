@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: docker/backend.Dockerfile
       target: runtime
-    image: uiagent-backend:m1
+    image: uiagent-backend:m2
     environment:
       OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"
       UIAGENT_START_TCP: "1"
@@ -12,6 +12,7 @@ services:
       UIAGENT_TCP_BIND_PORT: "15088"
       UIAGENT_IMAGE_ROOT: "/mnt/uiagent-images"
       UIAGENT_ALLOWED_IMAGE_ROOTS: "/mnt/uiagent-images:/app/examples"
+      UIAGENT_DATA_DIR: "/var/lib/uiagent/data"
     ports:
       - "${UIAGENT_HTTP_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_HTTP_PUBLISH_PORT:-8188}:8000"
       - "${UIAGENT_TCP_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_TCP_PUBLISH_PORT:-15088}:15088"
@@ -37,17 +38,46 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/frontend.Dockerfile
+      target: runtime
+    image: uiagent-frontend:m2
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${UIAGENT_FRONTEND_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_FRONTEND_PUBLISH_PORT:-5188}:80"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+      - /var/cache/nginx:mode=0777
+      - /var/run:mode=0777
+    mem_limit: 256m
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    networks: [uiagent-net]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
   test:
     build:
       context: .
       dockerfile: docker/backend.Dockerfile
       target: test
-    image: uiagent-backend:m1-test
+    image: uiagent-backend:m2-test
     profiles: [test]
     environment:
       OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"
       PYTHONPATH: /app/backend/src
-    command: ["sh", "-c", "ruff check backend/src tests && mypy backend/src --strict --ignore-missing-imports && pytest -q -W error"]
+    command: ["sh", "-c", "ruff check backend/src tests && mypy backend/src --strict --ignore-missing-imports && pytest -q -W error && cd frontend && npm run check"]
     networks: [uiagent-net]
 networks:
   uiagent-net:

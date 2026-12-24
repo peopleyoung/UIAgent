@@ -1,0 +1,1225 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json",
+  "version": "1.0",
+  "components": {
+    "GridLayout": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+        },
+        "component": {
+          "const": "GridLayout"
+        },
+        "@catalogId": {
+          "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+        },
+        "columns": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "gap": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 64
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "componentId": {
+                "$ref": "#/$defs/ComponentId"
+              },
+              "x": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "y": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "w": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 24
+              },
+              "h": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 64
+              }
+            },
+            "required": [
+              "componentId",
+              "x",
+              "y",
+              "w",
+              "h"
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 32
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "items"
+      ]
+    },
+    "VisionImageView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+        },
+        "component": {
+          "const": "VisionImageView"
+        },
+        "@catalogId": {
+          "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+        },
+        "frameSeq": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "frameId": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "imageUrl": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "width": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "height": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "overlays": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Overlay"
+              },
+              "minItems": 0,
+              "maxItems": 512
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "fit": {
+          "enum": [
+            "contain",
+            "cover",
+            "pixel"
+          ]
+        },
+        "showSource": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "showFrameMeta": {
+          "$ref": "#/$defs/DynamicBoolean"
+        },
+        "alt": {
+          "$ref": "#/$defs/DynamicString"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "frameId",
+        "imageUrl",
+        "width",
+        "height"
+      ]
+    },
+    "OkNgLamp": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+        },
+        "component": {
+          "const": "OkNgLamp"
+        },
+        "@catalogId": {
+          "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+        },
+        "value": {
+          "$ref": "#/$defs/DynamicBoolean"
+        },
+        "okLabel": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "ngLabel": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "unknownLabel": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "unknown": {
+          "$ref": "#/$defs/DynamicBoolean"
+        },
+        "okColor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^#[0-9A-Fa-f]{6}$"
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "ngColor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^#[0-9A-Fa-f]{6}$"
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "size": {
+          "enum": [
+            "sm",
+            "md",
+            "lg"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "value"
+      ]
+    },
+    "KpiMetricTile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+        },
+        "component": {
+          "const": "KpiMetricTile"
+        },
+        "@catalogId": {
+          "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+        },
+        "label": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": [
+                "string",
+                "number"
+              ]
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "unit": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "precision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 6
+        },
+        "tone": {
+          "enum": [
+            "neutral",
+            "good",
+            "warning",
+            "bad"
+          ]
+        },
+        "trend": {
+          "$ref": "#/$defs/DynamicNumber"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/DynamicString"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "label",
+        "value"
+      ]
+    },
+    "TrendChart": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+        },
+        "component": {
+          "const": "TrendChart"
+        },
+        "@catalogId": {
+          "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+        },
+        "title": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "series": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "color": {
+                    "type": "string",
+                    "pattern": "^#[0-9A-Fa-f]{6}$"
+                  },
+                  "points": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "x": {
+                          "type": "number"
+                        },
+                        "y": {
+                          "type": "number"
+                        }
+                      },
+                      "required": [
+                        "x",
+                        "y"
+                      ]
+                    },
+                    "minItems": 0,
+                    "maxItems": 600
+                  }
+                },
+                "required": [
+                  "name",
+                  "color",
+                  "points"
+                ]
+              },
+              "minItems": 0,
+              "maxItems": 4
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "xLabel": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "yLabel": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "yMin": {
+          "$ref": "#/$defs/DynamicNumber"
+        },
+        "yMax": {
+          "$ref": "#/$defs/DynamicNumber"
+        },
+        "maxPoints": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 600
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "title",
+        "series"
+      ]
+    },
+    "InspectionTable": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+        },
+        "component": {
+          "const": "InspectionTable"
+        },
+        "@catalogId": {
+          "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "key": {
+                "type": "string",
+                "minLength": 1
+              },
+              "label": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "text",
+                  "number",
+                  "status"
+                ]
+              },
+              "width": {
+                "type": "number",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "key",
+              "label",
+              "type"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 12
+        },
+        "rows": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "minItems": 0,
+              "maxItems": 500
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "maxRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "emptyText": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "rowKey": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "columns",
+        "rows"
+      ]
+    },
+    "CommStatusBadge": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+        },
+        "component": {
+          "const": "CommStatusBadge"
+        },
+        "@catalogId": {
+          "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "enum": [
+                "connected",
+                "disconnected",
+                "listening",
+                "error"
+              ]
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "deviceName": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "address": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "lastEventAt": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "pendingCount": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "showAddress": {
+          "$ref": "#/$defs/DynamicBoolean"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "status",
+        "deviceName"
+      ]
+    },
+    "TriggerButton": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+        },
+        "component": {
+          "const": "TriggerButton"
+        },
+        "@catalogId": {
+          "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+        },
+        "label": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "action": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "event": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "const": "trigger.run"
+                },
+                "context": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "event"
+          ]
+        },
+        "flowIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "minItems": 1
+        },
+        "disabled": {
+          "$ref": "#/$defs/DynamicBoolean"
+        },
+        "confirm": {
+          "$ref": "#/$defs/DynamicBoolean"
+        },
+        "variant": {
+          "enum": [
+            "primary",
+            "secondary",
+            "danger"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "label",
+        "action",
+        "flowIds"
+      ]
+    },
+    "ParamControlPanel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+        },
+        "component": {
+          "const": "ParamControlPanel"
+        },
+        "@catalogId": {
+          "const": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
+        },
+        "title": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "bindingId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "flowId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "nodeId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "key": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "integer",
+                  "number",
+                  "boolean",
+                  "string"
+                ]
+              },
+              "value": {
+                "$ref": "#/$defs/DynamicValue"
+              },
+              "min": {
+                "type": "number"
+              },
+              "max": {
+                "type": "number"
+              },
+              "step": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "enum": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "minItems": 1
+              },
+              "unit": {
+                "type": "string"
+              },
+              "readOnly": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "bindingId",
+              "flowId",
+              "nodeId",
+              "key",
+              "label",
+              "type",
+              "value",
+              "readOnly"
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "onPropose": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "event": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "const": "param.propose"
+                },
+                "context": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "event"
+          ]
+        },
+        "onReset": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "event": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "const": "param.reset"
+                },
+                "context": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "required": [
+            "event"
+          ]
+        },
+        "previewEnabled": {
+          "$ref": "#/$defs/DynamicBoolean"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "title",
+        "parameters",
+        "onPropose",
+        "previewEnabled"
+      ]
+    }
+  },
+  "$defs": {
+    "ComponentId": {
+      "type": "string",
+      "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+    },
+    "DataBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "@path": {
+          "type": "string",
+          "pattern": "^(/([^~]|~[01])*)?$"
+        }
+      },
+      "required": [
+        "@path"
+      ]
+    },
+    "DynamicString": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/DataBinding"
+        }
+      ]
+    },
+    "DynamicNumber": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "$ref": "#/$defs/DataBinding"
+        }
+      ]
+    },
+    "DynamicBoolean": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/DataBinding"
+        }
+      ]
+    },
+    "DynamicValue": {
+      "anyOf": [
+        {
+          "type": [
+            "string",
+            "number",
+            "boolean",
+            "null"
+          ]
+        },
+        {
+          "$ref": "#/$defs/DataBinding"
+        }
+      ]
+    },
+    "Point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y"
+      ],
+      "properties": {
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        }
+      }
+    },
+    "OverlayBase": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "geometry",
+        "stroke",
+        "opacity",
+        "lineWidth"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "regionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string"
+        },
+        "geometry": {
+          "type": "object"
+        },
+        "stroke": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "fill": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "opacity": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "lineWidth": {
+          "type": "number",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 8192
+        }
+      }
+    },
+    "Rect": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/OverlayBase"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "geometry"
+          ],
+          "properties": {
+            "kind": {
+              "const": "rect"
+            },
+            "geometry": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "x",
+                "y",
+                "w",
+                "h"
+              ],
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "w": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "h": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "PointOverlay": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/OverlayBase"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "geometry"
+          ],
+          "properties": {
+            "kind": {
+              "const": "point"
+            },
+            "geometry": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "x",
+                "y"
+              ],
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Circle": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/OverlayBase"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "geometry"
+          ],
+          "properties": {
+            "kind": {
+              "const": "circle"
+            },
+            "geometry": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "cx",
+                "cy",
+                "r"
+              ],
+              "properties": {
+                "cx": {
+                  "type": "number"
+                },
+                "cy": {
+                  "type": "number"
+                },
+                "r": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Ellipse": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/OverlayBase"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "geometry"
+          ],
+          "properties": {
+            "kind": {
+              "const": "ellipse"
+            },
+            "geometry": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "cx",
+                "cy",
+                "rx",
+                "ry",
+                "angleDeg"
+              ],
+              "properties": {
+                "cx": {
+                  "type": "number"
+                },
+                "cy": {
+                  "type": "number"
+                },
+                "rx": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "ry": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "angleDeg": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Text": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/OverlayBase"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "geometry",
+            "text"
+          ],
+          "properties": {
+            "kind": {
+              "const": "text"
+            },
+            "geometry": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "x",
+                "y"
+              ],
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                }
+              }
+            },
+            "text": {
+              "type": "string",
+              "maxLength": 8192
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Polygon": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/OverlayBase"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "geometry"
+          ],
+          "properties": {
+            "kind": {
+              "const": "polygon"
+            },
+            "geometry": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "points"
+              ],
+              "properties": {
+                "points": {
+                  "type": "array",
+                  "minItems": 3,
+                  "maxItems": 4096,
+                  "items": {
+                    "$ref": "#/$defs/Point"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Polyline": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/OverlayBase"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "geometry"
+          ],
+          "properties": {
+            "kind": {
+              "const": "polyline"
+            },
+            "geometry": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "points"
+              ],
+              "properties": {
+                "points": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 4096,
+                  "items": {
+                    "$ref": "#/$defs/Point"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "Overlay": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Rect"
+        },
+        {
+          "$ref": "#/$defs/PointOverlay"
+        },
+        {
+          "$ref": "#/$defs/Circle"
+        },
+        {
+          "$ref": "#/$defs/Ellipse"
+        },
+        {
+          "$ref": "#/$defs/Text"
+        },
+        {
+          "$ref": "#/$defs/Polygon"
+        },
+        {
+          "$ref": "#/$defs/Polyline"
+        }
+      ]
+    }
+  }
+}

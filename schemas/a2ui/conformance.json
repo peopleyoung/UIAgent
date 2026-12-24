@@ -1,0 +1,1101 @@
+{
+  "componentIds": [
+    {
+      "value": "root",
+      "valid": true
+    },
+    {
+      "value": "_private",
+      "valid": true
+    },
+    {
+      "value": "c_0123456789abcdef0123456789abcdef",
+      "valid": true
+    },
+    {
+      "value": "工位一",
+      "valid": true
+    },
+    {
+      "value": "équipement",
+      "valid": true
+    },
+    {
+      "value": "",
+      "valid": false
+    },
+    {
+      "value": "1root",
+      "valid": false
+    },
+    {
+      "value": "123",
+      "valid": false
+    },
+    {
+      "value": "123e4567-e89b-42d3-a456-426614174000",
+      "valid": false
+    },
+    {
+      "value": "a-b",
+      "valid": false
+    },
+    {
+      "value": "a.b",
+      "valid": false
+    },
+    {
+      "value": "a/b",
+      "valid": false
+    },
+    {
+      "value": "a\n",
+      "valid": false
+    }
+  ],
+  "catalogs": [
+    {
+      "component": {
+        "id": "label",
+        "component": "Text",
+        "@catalogId": "https://a2ui.org/catalogs/basic/v1/catalog.json",
+        "text": "ready"
+      },
+      "valid": true
+    },
+    {
+      "component": {
+        "id": "label",
+        "component": "Text",
+        "text": "ready"
+      },
+      "valid": false
+    },
+    {
+      "component": {
+        "id": "x",
+        "component": "Text",
+        "@catalogId": "https://evil.example/catalog.json",
+        "text": "x"
+      },
+      "valid": false
+    },
+    {
+      "component": {
+        "id": "x",
+        "component": "KpiMetricTile",
+        "label": "x",
+        "value": 2,
+        "unit": "",
+        "precision": 0,
+        "tone": "neutral",
+        "unexpected": true
+      },
+      "valid": false
+    }
+  ],
+  "components": [
+    {
+      "name": "GridLayout.valid",
+      "component": {
+        "id": "root",
+        "component": "GridLayout",
+        "columns": 12,
+        "rows": 10,
+        "gap": {
+          "@path": "/layout/gap"
+        },
+        "items": [
+          {
+            "componentId": "child_a",
+            "x": 0,
+            "y": 0,
+            "w": 4,
+            "h": 2
+          }
+        ]
+      },
+      "valid": true
+    },
+    {
+      "name": "GridLayout.rejectsPlacements",
+      "component": {
+        "id": "root",
+        "component": "GridLayout",
+        "columns": 12,
+        "rows": 10,
+        "gap": 12,
+        "items": [
+          "child_a"
+        ],
+        "placements": [
+          {
+            "x": 0,
+            "y": 0,
+            "w": 4,
+            "h": 2
+          }
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "GridLayout.rejectsChildren",
+      "component": {
+        "id": "root",
+        "component": "GridLayout",
+        "columns": 12,
+        "rows": 10,
+        "gap": 12,
+        "items": [],
+        "children": [
+          "child_a"
+        ]
+      },
+      "valid": false
+    },
+    {
+      "name": "VisionImageView.validDynamic",
+      "component": {
+        "id": "img_1",
+        "component": "VisionImageView",
+        "frameSeq": {
+          "@path": "/flows/f1/latest/frameSeq"
+        },
+        "frameId": {
+          "@path": "/flows/f1/latest/frameId"
+        },
+        "imageUrl": {
+          "@path": "/flows/f1/latest/imageUrl"
+        },
+        "width": 1024,
+        "height": 768,
+        "overlays": {
+          "@path": "/flows/f1/latest/overlays"
+        },
+        "fit": "contain",
+        "showSource": "synthetic",
+        "showFrameMeta": true,
+        "alt": "station"
+      },
+      "valid": true
+    },
+    {
+      "name": "VisionImageView.negativeWidth",
+      "component": {
+        "id": "img_bad",
+        "component": "VisionImageView",
+        "frameSeq": -1,
+        "frameId": "",
+        "imageUrl": "",
+        "width": -10,
+        "height": 768,
+        "overlays": [],
+        "fit": "contain",
+        "showSource": "",
+        "showFrameMeta": true,
+        "alt": ""
+      },
+      "valid": false
+    },
+    {
+      "name": "OkNgLamp.validDynamic",
+      "component": {
+        "id": "lamp_1",
+        "component": "OkNgLamp",
+        "value": {
+          "@path": "/flows/f1/latest/okNg"
+        },
+        "okLabel": "OK",
+        "ngLabel": "NG",
+        "unknownLabel": "待检",
+        "unknown": {
+          "@path": "/flows/f1/latest/unknown"
+        },
+        "okColor": "#22c55e",
+        "ngColor": "#ef4444",
+        "size": "md"
+      },
+      "valid": true
+    },
+    {
+      "name": "OkNgLamp.badColor",
+      "component": {
+        "id": "lamp_bad",
+        "component": "OkNgLamp",
+        "value": true,
+        "okLabel": "OK",
+        "ngLabel": "NG",
+        "unknownLabel": "待检",
+        "unknown": false,
+        "okColor": "green",
+        "ngColor": "#ef4444",
+        "size": "md"
+      },
+      "valid": false
+    },
+    {
+      "name": "KpiMetricTile.validDynamic",
+      "component": {
+        "id": "kpi_1",
+        "component": "KpiMetricTile",
+        "label": "合格率",
+        "value": {
+          "@path": "/statistics/rate"
+        },
+        "unit": "%",
+        "precision": 1,
+        "tone": "good",
+        "trend": 1.5,
+        "updatedAt": "2026-12-24T00:00:00Z"
+      },
+      "valid": true
+    },
+    {
+      "name": "KpiMetricTile.badPrecision",
+      "component": {
+        "id": "kpi_bad",
+        "component": "KpiMetricTile",
+        "label": "合格率",
+        "value": 99,
+        "unit": "%",
+        "precision": 7,
+        "tone": "good"
+      },
+      "valid": false
+    },
+    {
+      "name": "TrendChart.validDynamic",
+      "component": {
+        "id": "chart_1",
+        "component": "TrendChart",
+        "title": "趋势",
+        "series": {
+          "@path": "/statistics/series"
+        },
+        "xLabel": "批次",
+        "yLabel": "区域数",
+        "yMin": 0,
+        "yMax": 100,
+        "maxPoints": 120
+      },
+      "valid": true
+    },
+    {
+      "name": "TrendChart.badMaxPoints",
+      "component": {
+        "id": "chart_bad",
+        "component": "TrendChart",
+        "title": "趋势",
+        "series": [],
+        "xLabel": "",
+        "yLabel": "",
+        "maxPoints": 0
+      },
+      "valid": false
+    },
+    {
+      "name": "InspectionTable.validDynamic",
+      "component": {
+        "id": "table_1",
+        "component": "InspectionTable",
+        "columns": [
+          {
+            "key": "id",
+            "label": "批次",
+            "type": "text"
+          }
+        ],
+        "rows": {
+          "@path": "/statistics/rows"
+        },
+        "maxRows": 100,
+        "emptyText": "暂无记录",
+        "rowKey": "id"
+      },
+      "valid": true
+    },
+    {
+      "name": "InspectionTable.emptyColumnKey",
+      "component": {
+        "id": "table_bad",
+        "component": "InspectionTable",
+        "columns": [
+          {
+            "key": "",
+            "label": "批次",
+            "type": "text"
+          }
+        ],
+        "rows": [],
+        "maxRows": 100,
+        "emptyText": "暂无记录",
+        "rowKey": ""
+      },
+      "valid": false
+    },
+    {
+      "name": "CommStatusBadge.validDynamic",
+      "component": {
+        "id": "comm_1",
+        "component": "CommStatusBadge",
+        "status": {
+          "@path": "/communication/status"
+        },
+        "deviceName": "TCP 服务端",
+        "address": "",
+        "lastEventAt": {
+          "@path": "/communication/lastEventAt"
+        },
+        "pendingCount": {
+          "@path": "/communication/pending"
+        },
+        "showAddress": false
+      },
+      "valid": true
+    },
+    {
+      "name": "CommStatusBadge.negativePending",
+      "component": {
+        "id": "comm_bad",
+        "component": "CommStatusBadge",
+        "status": "listening",
+        "deviceName": "TCP 服务端",
+        "address": "",
+        "pendingCount": -2,
+        "showAddress": false
+      },
+      "valid": false
+    },
+    {
+      "name": "TriggerButton.valid",
+      "component": {
+        "id": "trig_1",
+        "component": "TriggerButton",
+        "label": "事件触发",
+        "action": {
+          "event": {
+            "name": "trigger.run",
+            "context": {
+              "triggerId": "00000000-0000-4000-8000-000000000001"
+            }
+          }
+        },
+        "flowIds": [
+          "00000000-0000-4000-8000-000000000001"
+        ],
+        "disabled": false,
+        "confirm": true,
+        "variant": "primary"
+      },
+      "valid": true
+    },
+    {
+      "name": "TriggerButton.badActionName",
+      "component": {
+        "id": "trig_bad",
+        "component": "TriggerButton",
+        "label": "事件触发",
+        "action": {
+          "event": {
+            "name": "stats.clear"
+          }
+        },
+        "flowIds": [
+          "00000000-0000-4000-8000-000000000001"
+        ],
+        "disabled": false,
+        "confirm": true,
+        "variant": "primary"
+      },
+      "valid": false
+    },
+    {
+      "name": "ParamControlPanel.valid",
+      "component": {
+        "id": "param_1",
+        "component": "ParamControlPanel",
+        "title": "工艺参数",
+        "parameters": [
+          {
+            "bindingId": "00000000-0000-4000-8000-000000000001",
+            "flowId": "00000000-0000-4000-8000-000000000002",
+            "nodeId": "00000000-0000-4000-8000-000000000003",
+            "key": "threshold",
+            "label": "阈值",
+            "type": "integer",
+            "value": {
+              "@path": "/parameters/p1"
+            },
+            "min": 0,
+            "max": 255,
+            "step": 1,
+            "enum": [
+              0,
+              128,
+              255
+            ],
+            "readOnly": false
+          }
+        ],
+        "onPropose": {
+          "event": {
+            "name": "param.propose"
+          }
+        },
+        "onReset": {
+          "event": {
+            "name": "param.reset"
+          }
+        },
+        "previewEnabled": true
+      },
+      "valid": true
+    },
+    {
+      "name": "ParamControlPanel.zeroStepRejected",
+      "component": {
+        "id": "param_bad_step",
+        "component": "ParamControlPanel",
+        "title": "工艺参数",
+        "parameters": [
+          {
+            "bindingId": "00000000-0000-4000-8000-000000000001",
+            "flowId": "00000000-0000-4000-8000-000000000002",
+            "nodeId": "00000000-0000-4000-8000-000000000003",
+            "key": "threshold",
+            "label": "阈值",
+            "type": "integer",
+            "value": 10,
+            "step": 0,
+            "readOnly": false
+          }
+        ],
+        "onPropose": {
+          "event": {
+            "name": "param.propose"
+          }
+        },
+        "previewEnabled": true
+      },
+      "valid": false
+    },
+    {
+      "name": "ParamControlPanel.dynamicEnumRejected",
+      "component": {
+        "id": "param_bad_enum",
+        "component": "ParamControlPanel",
+        "title": "工艺参数",
+        "parameters": [
+          {
+            "bindingId": "00000000-0000-4000-8000-000000000001",
+            "flowId": "00000000-0000-4000-8000-000000000002",
+            "nodeId": "00000000-0000-4000-8000-000000000003",
+            "key": "method",
+            "label": "方法",
+            "type": "string",
+            "value": "otsu",
+            "enum": [
+              {
+                "@path": "/bad"
+              }
+            ],
+            "readOnly": false
+          }
+        ],
+        "onPropose": {
+          "event": {
+            "name": "param.propose"
+          }
+        },
+        "previewEnabled": true
+      },
+      "valid": false
+    }
+  ],
+  "grid": [
+    {
+      "items": [
+        {
+          "componentId": "a",
+          "x": 0,
+          "y": 0,
+          "w": 4,
+          "h": 2
+        },
+        {
+          "componentId": "b",
+          "x": 4,
+          "y": 0,
+          "w": 4,
+          "h": 2
+        }
+      ],
+      "columns": 12,
+      "rows": 8,
+      "valid": true
+    },
+    {
+      "items": [
+        {
+          "componentId": "a",
+          "x": 0,
+          "y": 0,
+          "w": 5,
+          "h": 2
+        },
+        {
+          "componentId": "b",
+          "x": 4,
+          "y": 0,
+          "w": 4,
+          "h": 2
+        }
+      ],
+      "columns": 12,
+      "rows": 8,
+      "valid": false
+    },
+    {
+      "items": [
+        {
+          "componentId": "a",
+          "x": 10,
+          "y": 0,
+          "w": 4,
+          "h": 2
+        }
+      ],
+      "columns": 12,
+      "rows": 8,
+      "valid": false
+    },
+    {
+      "items": [
+        {
+          "componentId": "a",
+          "x": 0,
+          "y": 0,
+          "w": 4,
+          "h": 2
+        },
+        {
+          "componentId": "a",
+          "x": 5,
+          "y": 0,
+          "w": 2,
+          "h": 2
+        }
+      ],
+      "columns": 12,
+      "rows": 8,
+      "valid": false
+    },
+    {
+      "items": [
+        {
+          "componentId": "1bad",
+          "x": 0,
+          "y": 0,
+          "w": 4,
+          "h": 2
+        }
+      ],
+      "columns": 12,
+      "rows": 8,
+      "valid": false
+    }
+  ],
+  "messages": [
+    {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "00000000-0000-4000-8000-000000000001",
+        "catalogId": "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json",
+        "components": [
+          {
+            "id": "root",
+            "component": "GridLayout"
+          }
+        ],
+        "dataModel": {}
+      }
+    },
+    {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "00000000-0000-4000-8000-000000000001",
+        "components": [
+          {
+            "id": "root",
+            "component": "GridLayout"
+          }
+        ]
+      }
+    },
+    {
+      "version": "1.0",
+      "updateDataModel": {
+        "surfaceId": "00000000-0000-4000-8000-000000000001",
+        "path": "/flows/x/latest/frameId",
+        "value": "frame"
+      }
+    },
+    {
+      "version": "1.0",
+      "deleteSurface": {
+        "surfaceId": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  ],
+  "overlays": [
+    {
+      "id": "r1",
+      "kind": "rect",
+      "geometry": {
+        "x": 1,
+        "y": 2,
+        "w": 3,
+        "h": 4
+      },
+      "stroke": "#ff0000",
+      "opacity": 1,
+      "lineWidth": 2,
+      "valid": true
+    },
+    {
+      "id": "p1",
+      "kind": "point",
+      "geometry": {
+        "x": 1,
+        "y": 2
+      },
+      "stroke": "#00ff00",
+      "opacity": 0.8,
+      "lineWidth": 1,
+      "valid": true
+    },
+    {
+      "id": "c1",
+      "kind": "circle",
+      "geometry": {
+        "cx": 5,
+        "cy": 6,
+        "r": 4
+      },
+      "stroke": "#0000ff",
+      "opacity": 1,
+      "lineWidth": 2,
+      "valid": true
+    },
+    {
+      "id": "e1",
+      "kind": "ellipse",
+      "geometry": {
+        "cx": 5,
+        "cy": 6,
+        "rx": 4,
+        "ry": 2,
+        "angleDeg": 25
+      },
+      "stroke": "#123456",
+      "opacity": 1,
+      "lineWidth": 2,
+      "valid": true
+    },
+    {
+      "id": "t1",
+      "kind": "text",
+      "geometry": {
+        "x": 5,
+        "y": 6
+      },
+      "text": "defect",
+      "stroke": "#abcdef",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": true
+    },
+    {
+      "id": "poly1",
+      "kind": "polygon",
+      "geometry": {
+        "points": [
+          {
+            "x": 0,
+            "y": 0
+          },
+          {
+            "x": 5,
+            "y": 0
+          },
+          {
+            "x": 2,
+            "y": 5
+          }
+        ]
+      },
+      "stroke": "#123456",
+      "opacity": 1,
+      "lineWidth": 2,
+      "valid": true
+    },
+    {
+      "id": "line1",
+      "kind": "polyline",
+      "geometry": {
+        "points": [
+          {
+            "x": 0,
+            "y": 0
+          },
+          {
+            "x": 5,
+            "y": 5
+          }
+        ]
+      },
+      "stroke": "#123456",
+      "opacity": 1,
+      "lineWidth": 2,
+      "valid": true
+    },
+    {
+      "id": "r2",
+      "regionId": "region-2",
+      "kind": "rect",
+      "geometry": {
+        "x": 0.25,
+        "y": 0.5,
+        "w": 2.5,
+        "h": 3.5
+      },
+      "stroke": "#ABCDEF",
+      "fill": "#112233",
+      "opacity": 0.4,
+      "lineWidth": 16,
+      "valid": true
+    },
+    {
+      "id": "r3",
+      "kind": "rect",
+      "geometry": {
+        "x": 0,
+        "y": 0,
+        "w": 1,
+        "h": 1
+      },
+      "stroke": "#000000",
+      "opacity": 0,
+      "lineWidth": 1,
+      "valid": true
+    },
+    {
+      "id": "bad-extra",
+      "kind": "rect",
+      "geometry": {
+        "x": 0,
+        "y": 0,
+        "w": 1,
+        "h": 1,
+        "radius": 2
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-kind",
+      "kind": "triangle",
+      "geometry": {
+        "x": 0,
+        "y": 0
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-color",
+      "kind": "point",
+      "geometry": {
+        "x": 0,
+        "y": 0
+      },
+      "stroke": "red",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-opacity",
+      "kind": "point",
+      "geometry": {
+        "x": 0,
+        "y": 0
+      },
+      "stroke": "#000000",
+      "opacity": 2,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-width",
+      "kind": "circle",
+      "geometry": {
+        "cx": 0,
+        "cy": 0,
+        "r": 0
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-ellipse",
+      "kind": "ellipse",
+      "geometry": {
+        "cx": 0,
+        "cy": 0,
+        "rx": 2,
+        "ry": 3
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-text",
+      "kind": "text",
+      "geometry": {
+        "x": 0,
+        "y": 0
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-poly",
+      "kind": "polygon",
+      "geometry": {
+        "points": [
+          {
+            "x": 0,
+            "y": 0
+          },
+          {
+            "x": 2,
+            "y": 2
+          }
+        ]
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-line",
+      "kind": "polyline",
+      "geometry": {
+        "points": [
+          {
+            "x": 0,
+            "y": 0
+          }
+        ]
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-point",
+      "kind": "point",
+      "geometry": {
+        "x": 0,
+        "y": 0,
+        "z": 2
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-opacity-low",
+      "kind": "point",
+      "geometry": {
+        "x": 0,
+        "y": 0
+      },
+      "stroke": "#000000",
+      "opacity": -0.1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-width-high",
+      "kind": "point",
+      "geometry": {
+        "x": 0,
+        "y": 0
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 17,
+      "valid": false
+    },
+    {
+      "id": "bad-empty",
+      "kind": "polygon",
+      "geometry": {
+        "points": []
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "valid": false
+    },
+    {
+      "id": "bad-base",
+      "kind": "rect",
+      "geometry": {
+        "x": 0,
+        "y": 0,
+        "w": 2,
+        "h": 2
+      },
+      "stroke": "#000000",
+      "opacity": 1,
+      "lineWidth": 1,
+      "secret": "x",
+      "valid": false
+    }
+  ],
+  "boundaries": [
+    {
+      "name": "VisionImageView.frameSeq.fractional",
+      "component": {
+        "id": "img_1",
+        "component": "VisionImageView",
+        "frameSeq": 1.5,
+        "frameId": {
+          "@path": "/flows/f1/latest/frameId"
+        },
+        "imageUrl": {
+          "@path": "/flows/f1/latest/imageUrl"
+        },
+        "width": 1024,
+        "height": 768,
+        "overlays": {
+          "@path": "/flows/f1/latest/overlays"
+        },
+        "fit": "contain",
+        "showSource": "synthetic",
+        "showFrameMeta": true,
+        "alt": "station"
+      },
+      "valid": false
+    },
+    {
+      "name": "VisionImageView.width.fractional",
+      "component": {
+        "id": "img_1",
+        "component": "VisionImageView",
+        "frameSeq": {
+          "@path": "/flows/f1/latest/frameSeq"
+        },
+        "frameId": {
+          "@path": "/flows/f1/latest/frameId"
+        },
+        "imageUrl": {
+          "@path": "/flows/f1/latest/imageUrl"
+        },
+        "width": 1.5,
+        "height": 768,
+        "overlays": {
+          "@path": "/flows/f1/latest/overlays"
+        },
+        "fit": "contain",
+        "showSource": "synthetic",
+        "showFrameMeta": true,
+        "alt": "station"
+      },
+      "valid": false
+    },
+    {
+      "name": "VisionImageView.height.fractional",
+      "component": {
+        "id": "img_1",
+        "component": "VisionImageView",
+        "frameSeq": {
+          "@path": "/flows/f1/latest/frameSeq"
+        },
+        "frameId": {
+          "@path": "/flows/f1/latest/frameId"
+        },
+        "imageUrl": {
+          "@path": "/flows/f1/latest/imageUrl"
+        },
+        "width": 1024,
+        "height": 1.5,
+        "overlays": {
+          "@path": "/flows/f1/latest/overlays"
+        },
+        "fit": "contain",
+        "showSource": "synthetic",
+        "showFrameMeta": true,
+        "alt": "station"
+      },
+      "valid": false
+    },
+    {
+      "name": "CommStatusBadge.pendingCount.fractional",
+      "component": {
+        "id": "comm_1",
+        "component": "CommStatusBadge",
+        "status": {
+          "@path": "/communication/status"
+        },
+        "deviceName": "TCP 服务端",
+        "address": "",
+        "lastEventAt": {
+          "@path": "/communication/lastEventAt"
+        },
+        "pendingCount": 1.5,
+        "showAddress": false
+      },
+      "valid": false
+    },
+    {
+      "name": "InspectionTable.width.subUnit",
+      "component": {
+        "id": "table_1",
+        "component": "InspectionTable",
+        "columns": [
+          {
+            "key": "id",
+            "label": "批次",
+            "type": "text",
+            "width": 0.5
+          }
+        ],
+        "rows": {
+          "@path": "/statistics/rows"
+        },
+        "maxRows": 100,
+        "emptyText": "暂无记录",
+        "rowKey": "id"
+      },
+      "valid": false
+    }
+  ]
+}
