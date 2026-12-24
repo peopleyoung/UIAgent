@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://uiagent.local/schemas/vision/overlay.schema.json",
+  "title": "UIAgent vision overlay",
+  "oneOf": [
+    {"$ref": "#/$defs/Rect"},
+    {"$ref": "#/$defs/PointOverlay"},
+    {"$ref": "#/$defs/Circle"},
+    {"$ref": "#/$defs/Ellipse"},
+    {"$ref": "#/$defs/Text"},
+    {"$ref": "#/$defs/Polygon"},
+    {"$ref": "#/$defs/Polyline"}
+  ],
+  "$defs": {
+    "Point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {"x": {"type": "number"}, "y": {"type": "number"}}
+    },
+    "OverlayBase": {
+      "type": "object",
+      "required": ["id", "kind", "geometry", "stroke", "opacity", "lineWidth"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "regionId": {"type": "string", "minLength": 1},
+        "kind": {"type": "string"},
+        "geometry": {"type": "object"},
+        "stroke": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+        "fill": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+        "opacity": {"type": "number", "minimum": 0, "maximum": 1},
+        "lineWidth": {"type": "number", "minimum": 1, "maximum": 16},
+        "text": {"type": "string", "maxLength": 8192}
+      }
+    },
+    "Rect": {"allOf": [{"$ref": "#/$defs/OverlayBase"}, {"type": "object", "required": ["kind", "geometry"], "properties": {"kind": {"const": "rect"}, "geometry": {"type": "object", "additionalProperties": false, "required": ["x", "y", "w", "h"], "properties": {"x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number", "exclusiveMinimum": 0}, "h": {"type": "number", "exclusiveMinimum": 0}}}}}], "unevaluatedProperties": false},
+    "PointOverlay": {"allOf": [{"$ref": "#/$defs/OverlayBase"}, {"type": "object", "required": ["kind", "geometry"], "properties": {"kind": {"const": "point"}, "geometry": {"type": "object", "additionalProperties": false, "required": ["x", "y"], "properties": {"x": {"type": "number"}, "y": {"type": "number"}}}}}], "unevaluatedProperties": false},
+    "Circle": {"allOf": [{"$ref": "#/$defs/OverlayBase"}, {"type": "object", "required": ["kind", "geometry"], "properties": {"kind": {"const": "circle"}, "geometry": {"type": "object", "additionalProperties": false, "required": ["cx", "cy", "r"], "properties": {"cx": {"type": "number"}, "cy": {"type": "number"}, "r": {"type": "number", "exclusiveMinimum": 0}}}}}], "unevaluatedProperties": false},
+    "Ellipse": {"allOf": [{"$ref": "#/$defs/OverlayBase"}, {"type": "object", "required": ["kind", "geometry"], "properties": {"kind": {"const": "ellipse"}, "geometry": {"type": "object", "additionalProperties": false, "required": ["cx", "cy", "rx", "ry", "angleDeg"], "properties": {"cx": {"type": "number"}, "cy": {"type": "number"}, "rx": {"type": "number", "exclusiveMinimum": 0}, "ry": {"type": "number", "exclusiveMinimum": 0}, "angleDeg": {"type": "number"}}}}}], "unevaluatedProperties": false},
+    "Text": {"allOf": [{"$ref": "#/$defs/OverlayBase"}, {"type": "object", "required": ["kind", "geometry", "text"], "properties": {"kind": {"const": "text"}, "geometry": {"type": "object", "additionalProperties": false, "required": ["x", "y"], "properties": {"x": {"type": "number"}, "y": {"type": "number"}}}, "text": {"type": "string", "maxLength": 8192}}}], "unevaluatedProperties": false},
+    "Polygon": {"allOf": [{"$ref": "#/$defs/OverlayBase"}, {"type": "object", "required": ["kind", "geometry"], "properties": {"kind": {"const": "polygon"}, "geometry": {"type": "object", "additionalProperties": false, "required": ["points"], "properties": {"points": {"type": "array", "minItems": 3, "maxItems": 4096, "items": {"$ref": "#/$defs/Point"}}}}}}], "unevaluatedProperties": false},
+    "Polyline": {"allOf": [{"$ref": "#/$defs/OverlayBase"}, {"type": "object", "required": ["kind", "geometry"], "properties": {"kind": {"const": "polyline"}, "geometry": {"type": "object", "additionalProperties": false, "required": ["points"], "properties": {"points": {"type": "array", "minItems": 2, "maxItems": 4096, "items": {"$ref": "#/$defs/Point"}}}}}}], "unevaluatedProperties": false}
+  }
+}

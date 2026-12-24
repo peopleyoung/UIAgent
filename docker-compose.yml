@@ -1,0 +1,61 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+      target: runtime
+    image: uiagent-backend:m1
+    environment:
+      OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"
+      UIAGENT_START_TCP: "1"
+      UIAGENT_TCP_BIND_HOST: "0.0.0.0"
+      UIAGENT_TCP_BIND_PORT: "15088"
+      UIAGENT_IMAGE_ROOT: "/mnt/uiagent-images"
+      UIAGENT_ALLOWED_IMAGE_ROOTS: "/mnt/uiagent-images:/app/examples"
+    ports:
+      - "${UIAGENT_HTTP_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_HTTP_PUBLISH_PORT:-8188}:8000"
+      - "${UIAGENT_TCP_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_TCP_PUBLISH_PORT:-15088}:15088"
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 1g
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    volumes:
+      - uiagent-data:/var/lib/uiagent
+      - uiagent-assets:/var/lib/uiagent/assets
+      - "${UIAGENT_IMAGE_ROOT:-./assets}:/mnt/uiagent-images:ro"
+      - uiagent-logs:/var/log/uiagent
+      - ./examples:/app/examples:ro
+    networks: [uiagent-net]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+  test:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+      target: test
+    image: uiagent-backend:m1-test
+    profiles: [test]
+    environment:
+      OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"
+      PYTHONPATH: /app/backend/src
+    command: ["sh", "-c", "ruff check backend/src tests && mypy backend/src --strict --ignore-missing-imports && pytest -q -W error"]
+    networks: [uiagent-net]
+networks:
+  uiagent-net:
+    name: uiagent-net
+volumes:
+  uiagent-data:
+    name: uiagent-data
+  uiagent-assets:
+    name: uiagent-assets
+  uiagent-logs:
+    name: uiagent-logs

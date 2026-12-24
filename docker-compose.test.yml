@@ -1,0 +1,9 @@
+services:
+  test:
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+      target: test
+    image: uiagent-backend:m1-test
+    profiles: [test]
+    command: ["sh", "-c", "ruff check backend/src tests && mypy backend/src --strict --ignore-missing-imports && pytest -q -W error"]

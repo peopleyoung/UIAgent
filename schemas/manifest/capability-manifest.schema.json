@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://uiagent.local/schemas/manifest/capability-manifest.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "schemeId", "sourceSchemaVersion", "sourceSha256", "schemeRevision", "manifestRevision", "flows", "nodes", "queues", "globalVariables", "communicationDevices", "receiveEvents", "sendEvents", "triggers", "diagnostics"],
+  "properties": {
+    "schemaVersion": {"const": "1.0"},
+    "schemeId": {"type": "string", "format": "uuid"},
+    "sourceSchemaVersion": {"const": 6},
+    "sourceSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "schemeRevision": {"type": "integer", "minimum": 1},
+    "manifestRevision": {"type": "integer", "minimum": 1},
+    "flows": {"type": "array", "items": {"$ref": "#/$defs/flow"}},
+    "nodes": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+    "queues": {"type": "array", "items": {"$ref": "#/$defs/queue"}},
+    "globalVariables": {"type": "array", "items": {"$ref": "#/$defs/globalVariable"}},
+    "communicationDevices": {"type": "array", "items": {"$ref": "#/$defs/device"}},
+    "receiveEvents": {"type": "array", "items": {"$ref": "#/$defs/event"}},
+    "sendEvents": {"type": "array", "items": {"$ref": "#/$defs/event"}},
+    "triggers": {"type": "array", "items": {"$ref": "#/$defs/trigger"}},
+    "diagnostics": {"type": "array", "items": {"$ref": "#/$defs/diagnostic"}}
+  },
+  "$defs": {
+    "uuid": {"type": "string", "format": "uuid"},
+    "port": {"type": "object", "additionalProperties": false, "required": ["portId", "valueType", "required", "nullable", "readable", "discovery"], "properties": {"portId": {"type": "string", "minLength": 1}, "valueType": {"enum": ["integer", "number", "boolean", "string", "image", "regions", "overlay", "object", "array", "unknown"]}, "required": {"type": "boolean"}, "nullable": {"type": "boolean"}, "readable": {"type": "boolean"}, "unit": {"type": "string"}, "discovery": {"type": "array", "minItems": 1, "items": {"enum": ["contract", "subscription", "runtime"]}}}},
+    "parameter": {"type": "object", "additionalProperties": false, "required": ["key", "label", "type", "rawType", "rawValue", "default", "current", "writable", "previewable", "applies", "sourcePointer"], "properties": {"key": {"type": "string", "minLength": 1}, "label": {"type": "string"}, "type": {"enum": ["integer", "number", "boolean", "string"]}, "rawType": {"enum": ["unsignedInteger", "floatingPoint", "boolean", "string"]}, "rawValue": {}, "default": {"type": ["string", "number", "boolean"]}, "current": {"type": ["string", "number", "boolean"]}, "enum": {"type": "array", "items": {"type": ["string", "number", "boolean"]}}, "minimum": {"type": "number"}, "maximum": {"type": "number"}, "step": {"type": "number", "exclusiveMinimum": 0}, "maxLength": {"type": "integer", "minimum": 0}, "pattern": {"type": "string"}, "unit": {"type": "string"}, "writable": {"type": "boolean"}, "previewable": {"type": "boolean"}, "applies": {"enum": ["next-run", "idle-only", "read-only"]}, "sourcePointer": {"type": "string"}}},
+    "queueColumn": {"type": "object", "additionalProperties": false, "required": ["name", "type"], "properties": {"name": {"type": "string"}, "type": {"enum": ["integer", "number", "boolean", "string", "image", "regions", "overlay", "object", "array", "unknown"]}}},
+    "diagnostic": {"type": "object", "additionalProperties": false, "required": ["code", "severity", "sourcePointer", "message"], "properties": {"code": {"type": "string"}, "severity": {"enum": ["warning", "error"]}, "sourcePointer": {"type": "string"}, "message": {"type": "string"}}},
+    "identity": {"type": "object", "additionalProperties": false, "required": ["uuid", "sourceId", "name", "sourcePointer"], "properties": {"uuid": {"$ref": "#/$defs/uuid"}, "sourceId": {"type": "string"}, "name": {"type": "string"}, "sourcePointer": {"type": "string"}}},
+    "flow": {"type": "object", "additionalProperties": false, "required": ["uuid", "sourceId", "name", "sourcePointer", "nodeIds", "triggerable", "role", "requiredQueueUuids"], "properties": {"uuid": {"$ref": "#/$defs/uuid"}, "sourceId": {"type": "string"}, "name": {"type": "string"}, "sourcePointer": {"type": "string"}, "nodeIds": {"type": "array", "items": {"$ref": "#/$defs/uuid"}}, "triggerable": {"type": "boolean"}, "role": {"enum": ["station", "aggregate"]}, "requiredQueueUuids": {"type": "array", "items": {"$ref": "#/$defs/uuid"}}}},
+    "node": {"type": "object", "additionalProperties": false, "required": ["uuid", "sourceId", "name", "sourcePointer", "flowId", "operatorId", "contractVersion", "supported", "enabled", "inputPorts", "outputPorts", "parameters"], "properties": {"uuid": {"$ref": "#/$defs/uuid"}, "sourceId": {"type": "string"}, "name": {"type": "string"}, "sourcePointer": {"type": "string"}, "flowId": {"$ref": "#/$defs/uuid"}, "operatorId": {"type": "string"}, "contractVersion": {"type": "integer", "minimum": 1}, "supported": {"type": "boolean"}, "enabled": {"type": "boolean"}, "inputPorts": {"type": "array", "items": {"$ref": "#/$defs/port"}}, "outputPorts": {"type": "array", "items": {"$ref": "#/$defs/port"}}, "parameters": {"type": "array", "items": {"$ref": "#/$defs/parameter"}}}},
+    "queue": {"type": "object", "additionalProperties": false, "required": ["uuid", "sourceId", "name", "sourcePointer", "cacheRows", "imageRows", "columns", "asyncTrigger", "triggerFlowIds"], "properties": {"uuid": {"$ref": "#/$defs/uuid"}, "sourceId": {"type": "string"}, "name": {"type": "string"}, "sourcePointer": {"type": "string"}, "cacheRows": {"type": "integer", "minimum": 1}, "imageRows": {"type": "integer", "minimum": 0}, "columns": {"type": "array", "items": {"$ref": "#/$defs/queueColumn"}}, "asyncTrigger": {"type": "boolean"}, "triggerFlowIds": {"type": "array", "items": {"$ref": "#/$defs/uuid"}}}},
+    "globalVariable": {"type": "object", "additionalProperties": false, "required": ["uuid", "sourceId", "name", "sourcePointer", "valueType", "initialValue", "resettable"], "properties": {"uuid": {"$ref": "#/$defs/uuid"}, "sourceId": {"type": "string"}, "name": {"type": "string"}, "sourcePointer": {"type": "string"}, "valueType": {"type": "string"}, "initialValue": {}, "resettable": {"type": "boolean"}}},
+    "device": {"type": "object", "additionalProperties": false, "required": ["uuid", "sourceId", "name", "sourcePointer", "type", "configuredPort", "bindOverrideRequired"], "properties": {"uuid": {"$ref": "#/$defs/uuid"}, "sourceId": {"type": "string"}, "name": {"type": "string"}, "sourcePointer": {"type": "string"}, "type": {"type": "string"}, "configuredPort": {"type": ["integer", "null"], "minimum": 1, "maximum": 65535}, "bindOverrideRequired": {"type": "boolean"}}},
+    "event": {"type": "object", "additionalProperties": false, "required": ["uuid", "sourceId", "name", "sourcePointer"], "properties": {"uuid": {"$ref": "#/$defs/uuid"}, "sourceId": {"type": "string"}, "name": {"type": "string"}, "sourcePointer": {"type": "string"}, "deviceId": {"$ref": "#/$defs/uuid"}, "triggerIds": {"type": "array", "items": {"$ref": "#/$defs/uuid"}}}},
+    "trigger": {"type": "object", "additionalProperties": false, "required": ["uuid", "sourceId", "name", "sourcePointer", "eventId", "targetFlowIds", "priority", "command"], "properties": {"uuid": {"$ref": "#/$defs/uuid"}, "sourceId": {"type": "string"}, "name": {"type": "string"}, "sourcePointer": {"type": "string"}, "eventId": {"$ref": "#/$defs/uuid"}, "targetFlowIds": {"type": "array", "items": {"$ref": "#/$defs/uuid"}}, "priority": {"type": "integer"}, "command": {"const": "run-flow"}}}
+  }
+}
