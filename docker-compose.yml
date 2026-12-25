@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: docker/backend.Dockerfile
       target: runtime
-    image: uiagent-backend:m3
+    image: uiagent-backend:m4
     environment:
       OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"
       UIAGENT_START_TCP: "1"
@@ -54,7 +54,7 @@ services:
       context: .
       dockerfile: docker/frontend.Dockerfile
       target: runtime
-    image: uiagent-frontend:m3
+    image: uiagent-frontend:m4
     depends_on:
       backend:
         condition: service_healthy
@@ -83,7 +83,7 @@ services:
       context: .
       dockerfile: docker/backend.Dockerfile
       target: test
-    image: uiagent-backend:m3-test
+    image: uiagent-backend:m4-test
     profiles: [test]
     environment:
       OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"

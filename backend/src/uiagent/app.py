@@ -13,7 +13,7 @@ import sqlite3
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
 from typing import Any, NoReturn, cast
@@ -55,6 +55,7 @@ from .engine.variables import VariableStore
 from .schemes import Scheme, SchemeError, import_scheme
 from .session import SESSION_COOKIE, Session, SessionManager
 from .values import ImageValue
+from .ws_hub import WSClientQueue, event_byte_size
 
 STARTED = monotonic()
 MAX_IDEMPOTENCY_ENTRIES = 1024
@@ -81,8 +82,8 @@ asset_membership: dict[str, str] = {}
 asset_owners: dict[str, str] = {}
 events: deque[dict[str, Any]] = deque(maxlen=1000)
 _event_seq = 0
-_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
-_subscriber_sessions: dict[asyncio.Queue[dict[str, Any]], str] = {}
+_subscribers: set[WSClientQueue] = set()
+_subscriber_sessions: dict[WSClientQueue, str] = {}
 _session_websockets: dict[str, set[WebSocket]] = {}
 
 
@@ -178,10 +179,11 @@ async def _broadcast(event: dict[str, Any]) -> None:
     _event_seq += 1
     published = {**event, "seq": _event_seq}
     events.append(published)
+    if not _subscribers:
+        return
+    size = event_byte_size(published)
     for subscriber in tuple(_subscribers):
-        try:
-            subscriber.put_nowait(published)
-        except asyncio.QueueFull:
+        if not subscriber.enqueue(published, size):
             _subscribers.discard(subscriber)
 
 
@@ -622,10 +624,17 @@ async def agent_chat(request: Request) -> dict[str, Any]:
 async def ready() -> dict[str, Any]:
     if scheme is None:
         _raise(503, "NOT_READY", "no scheme has been imported")
+    sqlite_rw = False
+    data_dir_writable = False
     try:
         store = document_store()
         with store.connection() as connection:
             connection.execute("SELECT 1").fetchone()
+        db_parent = store.path.parent
+        data_dir_writable = db_parent.exists() and os.access(db_parent, os.W_OK)
+        sqlite_rw = store.path.exists() and os.access(store.path, os.R_OK | os.W_OK)
+        if not data_dir_writable or not sqlite_rw:
+            _raise(503, "DEPENDENCY_UNAVAILABLE", "data directory or sqlite database is not writable")
         operators = len(registry.ids())
         if operators != 14:
             _raise(503, "OPERATOR_REGISTRY_UNAVAILABLE", "operator registry is incomplete")
@@ -638,6 +647,12 @@ async def ready() -> dict[str, Any]:
         "schemeImported": True,
         "operators": operators,
         "schemeId": scheme.scheme_id,
+        "checks": {
+            "sqliteReadWrite": sqlite_rw,
+            "dataDirWritable": data_dir_writable,
+            "operatorRegistry": operators == 14,
+            "tcpListener": tcp_running,
+        },
         "capabilities": {"http": True, "websocket": True, "tcp": tcp_running, "agent": True, "preview": True},
         "ports": {"http": 8000, "tcp": tcp_sockets[0].getsockname()[1] if tcp_sockets else None},
     }
@@ -1409,6 +1424,48 @@ def _event_topic(event_type: str) -> str:
     return "engine"
 
 
+def _heartbeat_frame() -> dict[str, Any]:
+    now = datetime.now(UTC)
+    deadline = now + timedelta(seconds=30)
+    return {
+        "type": "heartbeat",
+        "seq": _event_seq,
+        "serverTime": now.isoformat().replace("+00:00", "Z"),
+        "deadline": deadline.isoformat().replace("+00:00", "Z"),
+    }
+
+
+async def _build_ws_snapshot() -> dict[str, Any]:
+    vars_snapshot = await variables.snapshot()
+    queue_summaries = [
+        {
+            "queueId": queue_id,
+            "queueUuid": queue.queue_uuid,
+            "depth": queue.depth(),
+            "capacity": queue.cache_rows,
+        }
+        for queue_id, queue in queues.items()
+    ]
+    flow_states = (
+        {flow_id: str(runtime.state) for flow_id, runtime in engine.flows.items()}
+        if engine is not None
+        else {}
+    )
+    return {
+        "type": "snapshot",
+        "seq": _event_seq,
+        "schemeRevision": engine.scheme_revision if engine else 1,
+        "parameterRevision": engine.parameter_revision if engine else 1,
+        "statsEpoch": engine.stats_epoch if engine else 0,
+        "dataModel": {"variables": vars_snapshot},
+        "queues": queue_summaries,
+        "engine": {
+            "schemeId": scheme.scheme_id if scheme else None,
+            "flows": flow_states,
+        },
+    }
+
+
 async def _websocket_loop(websocket: WebSocket, scheme_id: str | None = None) -> None:
     if not _origin_allowed(websocket.headers.get("origin")):
         await websocket.close(code=1008)
@@ -1428,12 +1485,23 @@ async def _websocket_loop(websocket: WebSocket, scheme_id: str | None = None) ->
     if scheme_id is not None and (scheme is None or scheme.scheme_id != scheme_id):
         await websocket.close(code=4404)
         return
-    subscriber: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+    raw_after = websocket.query_params.get("after")
+    after_param: int | None = None
+    if raw_after is not None and raw_after.isdigit():
+        after_param = int(raw_after)
+
+    subscriber = WSClientQueue()
     _subscribers.add(subscriber)
     _subscriber_sessions[subscriber] = auth_session.session_id
     _session_websockets.setdefault(auth_session.session_id, set()).add(websocket)
+    send_lock = asyncio.Lock()
+
+    async def safe_send(payload: dict[str, Any]) -> None:
+        async with send_lock:
+            await websocket.send_json(payload)
+
     try:
-        await websocket.send_json({
+        await safe_send({
             "type": "welcome",
             "connectionId": str(uuid4()),
             "sessionId": auth_session.session_id,
@@ -1446,69 +1514,176 @@ async def _websocket_loop(websocket: WebSocket, scheme_id: str | None = None) ->
         })
         try:
             message = await asyncio.wait_for(websocket.receive_json(), 5.0)
-            if message.get("type") not in {"subscribe", "heartbeat"}:
+            if not isinstance(message, dict) or message.get("type") not in {"subscribe", "heartbeat"}:
                 await websocket.close(code=1008)
                 return
         except TimeoutError:
             await websocket.close(code=1008)
             return
+
         raw_topics = message.get("topics")
         subscribed_topics: set[str] | None = (
             {str(t) for t in raw_topics if isinstance(t, str)}
             if isinstance(raw_topics, list) and raw_topics
             else None
         )
+        raw_flow_ids = message.get("flowIds")
+        subscribed_flow_ids: set[str] | None = (
+            {str(fid) for fid in raw_flow_ids if isinstance(fid, str)}
+            if isinstance(raw_flow_ids, list) and raw_flow_ids
+            else None
+        )
         since_seq = message.get("sinceSeq", 0)
         if type(since_seq) is not int or since_seq < 0:
             since_seq = 0
-        recent = [ev for ev in list(events) if int(ev.get("seq", 0)) > since_seq]
-        latest_valid_frame_seq: dict[str, int] = {}
-        latest_valid_preview_seq: dict[str, int] = {}
-        for ev in recent:
-            if ev.get("type") != "frame.updated":
-                continue
-            fid = str(ev.get("frameId") or "")
-            flow_key = str(ev.get("flowId") or "")
-            if not fid or not frame_store.has(fid):
-                continue
-            if ev.get("preview") is True:
-                if ev.get("previewSessionId") == auth_session.session_id:
-                    latest_valid_preview_seq[flow_key] = int(ev.get("seq", 0))
-            else:
-                latest_valid_frame_seq[flow_key] = int(ev.get("seq", 0))
-        for event in recent:
-            ev_type = str(event.get("type") or "")
-            if event.get("preview") is True and event.get("previewSessionId") != auth_session.session_id:
-                continue
-            if subscribed_topics is not None and _event_topic(ev_type) not in subscribed_topics:
-                continue
-            if ev_type == "frame.updated":
-                flow_key = str(event.get("flowId") or "")
-                expected_seq = latest_valid_preview_seq.get(flow_key) if event.get("preview") is True else latest_valid_frame_seq.get(flow_key)
-                if int(event.get("seq", -1)) != expected_seq:
+        effective_after = after_param if after_param is not None else since_seq
+        has_explicit_after = after_param is not None or ("sinceSeq" in message and type(message.get("sinceSeq")) is int)
+
+        ring_snapshot = list(events)
+        oldest_seq = int(ring_snapshot[0].get("seq", 0)) if ring_snapshot else 0
+        gap_resynced = False
+        if has_explicit_after and ring_snapshot and oldest_seq > 1 and effective_after < oldest_seq:
+            from_seq = effective_after + 1
+            to_seq = max(from_seq, oldest_seq - 1)
+            dropped_count = max(1, oldest_seq - effective_after - 1) if effective_after < oldest_seq - 1 else 1
+            await safe_send({
+                "type": "stream.gap",
+                "fromSeq": from_seq,
+                "toSeq": to_seq,
+                "droppedCount": dropped_count,
+                "reason": "ring_buffer_evicted",
+            })
+            snapshot_msg = await _build_ws_snapshot()
+            await safe_send(snapshot_msg)
+            gap_resynced = True
+
+        if not gap_resynced:
+            recent = [ev for ev in ring_snapshot if int(ev.get("seq", 0)) > effective_after]
+            latest_valid_frame_seq: dict[str, int] = {}
+            latest_valid_preview_seq: dict[str, int] = {}
+            for ev in recent:
+                if ev.get("type") != "frame.updated":
                     continue
-            await websocket.send_json(event)
-        while True:
-            if not sessions.has(auth_session.session_id):
-                await websocket.close(code=4401)
-                return
-            try:
-                event = await asyncio.wait_for(subscriber.get(), 30.0)
-                if not sessions.has(auth_session.session_id):
-                    await websocket.close(code=4401)
-                    return
+                fid = str(ev.get("frameId") or "")
+                flow_key = str(ev.get("flowId") or "")
+                if not fid or not frame_store.has(fid):
+                    continue
+                if ev.get("preview") is True:
+                    if ev.get("previewSessionId") == auth_session.session_id:
+                        latest_valid_preview_seq[flow_key] = int(ev.get("seq", 0))
+                else:
+                    latest_valid_frame_seq[flow_key] = int(ev.get("seq", 0))
+            for event in recent:
                 ev_type = str(event.get("type") or "")
                 if event.get("preview") is True and event.get("previewSessionId") != auth_session.session_id:
                     continue
                 if subscribed_topics is not None and _event_topic(ev_type) not in subscribed_topics:
                     continue
-                if scheme_id is None or event.get("flowId") in {None, scheme_id} or scheme_id == (scheme.scheme_id if scheme else None):
-                    await websocket.send_json(event)
-            except TimeoutError:
-                if not sessions.has(auth_session.session_id):
-                    await websocket.close(code=4401)
-                    return
-                await websocket.send_json({"type": "heartbeat", "seq": _event_seq})
+                if subscribed_flow_ids is not None and event.get("flowId") is not None and str(event.get("flowId")) not in subscribed_flow_ids:
+                    continue
+                if ev_type == "frame.updated":
+                    flow_key = str(event.get("flowId") or "")
+                    expected_seq = latest_valid_preview_seq.get(flow_key) if event.get("preview") is True else latest_valid_frame_seq.get(flow_key)
+                    if int(event.get("seq", -1)) != expected_seq:
+                        continue
+                await safe_send(event)
+
+        if message.get("type") == "heartbeat":
+            await safe_send(_heartbeat_frame())
+
+        async def receiver() -> None:
+            nonlocal subscribed_topics, subscribed_flow_ids
+            try:
+                while True:
+                    incoming = await websocket.receive_json()
+                    if not sessions.has(auth_session.session_id):
+                        await websocket.close(code=4401)
+                        return
+                    if not isinstance(incoming, dict):
+                        continue
+                    msg_type = incoming.get("type")
+                    if msg_type == "subscribe":
+                        inc_topics = incoming.get("topics")
+                        if isinstance(inc_topics, list):
+                            if subscribed_topics is None:
+                                subscribed_topics = {str(t) for t in inc_topics if isinstance(t, str)}
+                            else:
+                                subscribed_topics.update(str(t) for t in inc_topics if isinstance(t, str))
+                        inc_flows = incoming.get("flowIds")
+                        if isinstance(inc_flows, list):
+                            subscribed_flow_ids = {str(f) for f in inc_flows if isinstance(f, str)}
+                        client_seq = incoming.get("clientSeq", _event_seq)
+                        await safe_send({"type": "ack", "seq": _event_seq, "clientSeq": client_seq if type(client_seq) is int else _event_seq})
+                    elif msg_type == "unsubscribe":
+                        inc_topics = incoming.get("topics")
+                        if isinstance(inc_topics, list) and subscribed_topics is not None:
+                            subscribed_topics.difference_update(str(t) for t in inc_topics if isinstance(t, str))
+                        inc_flows = incoming.get("flowIds")
+                        if isinstance(inc_flows, list) and subscribed_flow_ids is not None:
+                            subscribed_flow_ids.difference_update(str(f) for f in inc_flows if isinstance(f, str))
+                        client_seq = incoming.get("clientSeq", _event_seq)
+                        await safe_send({"type": "ack", "seq": _event_seq, "clientSeq": client_seq if type(client_seq) is int else _event_seq})
+                    elif msg_type == "ack":
+                        client_seq = incoming.get("clientSeq", incoming.get("seq", _event_seq))
+                        await safe_send({"type": "ack", "seq": _event_seq, "clientSeq": client_seq if type(client_seq) is int else _event_seq})
+                    elif msg_type == "heartbeat":
+                        await safe_send(_heartbeat_frame())
+            except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+                return
+
+        async def sender() -> None:
+            try:
+                while True:
+                    if not sessions.has(auth_session.session_id):
+                        await websocket.close(code=4401)
+                        return
+                    if subscriber.overflowed and subscriber.overflow_gap is not None:
+                        await safe_send(subscriber.overflow_gap)
+                        await websocket.close(code=1013)
+                        return
+                    try:
+                        event = await subscriber.get(timeout=30.0)
+                        if not sessions.has(auth_session.session_id):
+                            await websocket.close(code=4401)
+                            return
+                        if event is None:
+                            if subscriber.overflow_gap is not None:
+                                await safe_send(subscriber.overflow_gap)
+                            await websocket.close(code=1013)
+                            return
+                        ev_type = str(event.get("type") or "")
+                        if event.get("preview") is True and event.get("previewSessionId") != auth_session.session_id:
+                            continue
+                        if subscribed_topics is not None and _event_topic(ev_type) not in subscribed_topics:
+                            continue
+                        if subscribed_flow_ids is not None and event.get("flowId") is not None and str(event.get("flowId")) not in subscribed_flow_ids:
+                            continue
+                        if scheme_id is None or event.get("flowId") in {None, scheme_id} or scheme_id == (scheme.scheme_id if scheme else None):
+                            await safe_send(event)
+                    except TimeoutError:
+                        if not sessions.has(auth_session.session_id):
+                            await websocket.close(code=4401)
+                            return
+                        await safe_send(_heartbeat_frame())
+            except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+                return
+
+        recv_task = asyncio.create_task(receiver())
+        send_task = asyncio.create_task(sender())
+        try:
+            done, pending = await asyncio.wait({recv_task, send_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                exc = task.exception()
+                if exc is not None and not isinstance(exc, (WebSocketDisconnect, RuntimeError, ValueError, TypeError, asyncio.CancelledError)):
+                    raise exc
+        finally:
+            if not recv_task.done():
+                recv_task.cancel()
+            if not send_task.done():
+                send_task.cancel()
     except (WebSocketDisconnect, RuntimeError, ValueError, TypeError):
         return
     finally:
