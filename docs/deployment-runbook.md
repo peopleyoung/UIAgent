@@ -36,11 +36,19 @@ UIAGENT_LLM_API_KEY=CHANGE_ME
 UIAGENT_LLM_MODEL=
 UIAGENT_LLM_ALLOWED_HOSTS=
 UIAGENT_LLM_ALLOW_LOOPBACK=false
-UIAGENT_DEV_USERNAME=
-UIAGENT_DEV_PASSWORD_SHA256=
+UIAGENT_COMPOSE_SUBNET=172.30.0.0/24
+UIAGENT_NGINX_CONTAINER_IP=172.30.0.2
+UIAGENT_BACKEND_CONTAINER_IP=172.30.0.3
+UIAGENT_TRUSTED_PROXY_CIDRS=172.30.0.2/32
+UIAGENT_ADMIN_USERNAME=admin-operator
+UIAGENT_ADMIN_PASSWORD=
 UIAGENT_SESSION_SECURE=false
 ```
 
+- 首次启动且账户库没有启用管理员时，必须配置 `UIAGENT_ADMIN_USERNAME` 与 `UIAGENT_ADMIN_PASSWORD`，也可使用 `UIAGENT_ADMIN_PASSWORD_SHA256` 代替明文密码变量。管理员建立后，密码以加盐 scrypt 保存。旧 `UIAGENT_DEV_*` 变量不会创建或提升账号。
+- Nginx/backend 使用固定地址 `UIAGENT_NGINX_CONTAINER_IP` 与 `UIAGENT_BACKEND_CONTAINER_IP`，`UIAGENT_TRUSTED_PROXY_CIDRS` 只应包含可信反向代理地址。修改 Compose 子网或任一容器地址时同步调整这些变量。Uvicorn 关闭内建代理头解析，应用仅在 TCP 对端属于可信 CIDR 时采纳 Nginx 覆盖后的 `X-Real-IP`。
+- Compose 固定 backend 为 `172.30.0.3`，frontend/Nginx 为 `172.30.0.2`。若本机 `uiagent-net` 仍使用旧地址分配或旧实例，请在计划维护时先执行 `docker compose down`（不要加 `-v`，以保留数据卷），再执行 `docker compose up --build -d`。本地 `.env` 中的非回环 HTTP 模型 Base URL 必须把对应主机或 IP 加入 `UIAGENT_LLM_ALLOWED_HOSTS`，否则 SSRF 安全策略会拒绝该网关。
+- 模型单次请求默认超时为 50 秒，整次 UIAgent 对话（含修复轮）默认总预算为 105 秒，低于 Nginx 的 130 秒读超时。可以用 `UIAGENT_LLM_TIMEOUT_SECONDS` 与 `UIAGENT_AGENT_CHAT_TOTAL_TIMEOUT_SECONDS` 调整，但总预算最高限制为 120 秒。
 - 离线/无模型网关场景下，保持 `UIAGENT_LLM_API_KEY=` 为空即可，系统自动回退至规则引擎生成默认页面。
 - 禁止在日志、健康检查响应、错误详情或 SQLite 中记录任何密钥明文。
 

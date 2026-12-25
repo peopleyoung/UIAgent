@@ -5,14 +5,16 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from uiagent import app as app_module
 
 SAMPLE_PATH = Path(__file__).resolve().parents[2] / "examples" / "02_定子_全局触发_TCP_算法示例版.improject"
 
 
-def test_m4_full_e2e_business_workflow() -> None:
-    admin_sess = app_module.sessions.create("admin")
+def test_m4_full_e2e_business_workflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UIAGENT_START_TCP", "0")
+    admin_sess = app_module.sessions.create("operator")
     headers = {"X-CSRF-Token": admin_sess.csrf_token}
 
     with TestClient(app_module.app) as client:

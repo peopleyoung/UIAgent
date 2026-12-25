@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -15,6 +16,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from time import monotonic
 from typing import Any, NoReturn, cast
 from urllib.parse import urlsplit
@@ -43,6 +45,7 @@ from .agent.gateway import (
 from .assets.security import PathMapper, validate_image_bytes
 from .assets.uploads import decode_upload
 from .communication.tcp_server import TcpServer
+from .documents.routes import default_data_dir
 from .documents.routes import router as document_router
 from .documents.routes import store as document_store
 from .documents.store import StoreError
@@ -53,13 +56,17 @@ from .engine.queues import DataQueue
 from .engine.service import EngineService
 from .engine.variables import VariableStore
 from .schemes import Scheme, SchemeError, import_scheme
+from .schemes.store import SchemeRegistryStore
 from .session import SESSION_COOKIE, Session, SessionManager
 from .values import ImageValue
 from .ws_hub import WSClientQueue, event_byte_size
 
+_LOGGER = logging.getLogger(__name__)
+
 STARTED = monotonic()
 MAX_IDEMPOTENCY_ENTRIES = 1024
 scheme: Scheme | None = None
+scheme_registry: SchemeRegistryStore | None = None
 queues: dict[str, DataQueue] = {}
 variables = VariableStore()
 frame_store = FrameStore()
@@ -71,7 +78,8 @@ sessions = SessionManager()
 gateway_settings: GatewaySettings | None = None
 gateway_revision = 0
 gateway_source = "none"
-gateway_metadata: dict[str, str] = {}
+gateway_metadata: dict[str, Any] = {}
+gateway_config_error: dict[str, str] | None = None
 stats_clear_results: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 trigger_idempotency_results: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 scheme_settings: dict[str, dict[str, Any]] = {}
@@ -85,6 +93,82 @@ _event_seq = 0
 _subscribers: set[WSClientQueue] = set()
 _subscriber_sessions: dict[WSClientQueue, str] = {}
 _session_websockets: dict[str, set[WebSocket]] = {}
+
+
+class LoginRateLimiter:
+    def __init__(self, *, username_limit: int = 10, ip_limit: int = 60, window_seconds: float = 60.0) -> None:
+        self.username_limit = username_limit
+        self.ip_limit = ip_limit
+        self.window_seconds = window_seconds
+        self._attempts: OrderedDict[str, deque[float]] = OrderedDict()
+        self._lock = Lock()
+
+    def check(self, client_ip: str, username: str, now: float | None = None) -> int | None:
+        current = monotonic() if now is None else now
+        keys = ((f"ip:{client_ip}", self.ip_limit), (f"username:{username.strip().casefold()[:64]}", self.username_limit))
+        with self._lock:
+            self._prune(keys, current)
+            for key, limit in keys:
+                entries = self._attempts.get(key)
+                if entries is not None and len(entries) >= limit:
+                    return max(1, int(self.window_seconds - (current - entries[0]) + 0.999))
+
+        return None
+
+    def record_failure(self, client_ip: str, username: str, now: float | None = None) -> None:
+        current = monotonic() if now is None else now
+        keys = (f"ip:{client_ip}", f"username:{username.strip().casefold()[:64]}")
+        with self._lock:
+            self._prune(tuple((key, 0) for key in keys), current)
+            for key in keys:
+                entries = self._attempts.setdefault(key, deque())
+                entries.append(current)
+                self._attempts.move_to_end(key)
+            while len(self._attempts) > 8192:
+                self._attempts.popitem(last=False)
+
+    def record_success(self, username: str) -> None:
+        key = f"username:{username.strip().casefold()[:64]}"
+        with self._lock:
+            self._attempts.pop(key, None)
+
+    def _prune(self, keys: tuple[tuple[str, int], ...], current: float) -> None:
+        for key, _ in keys:
+            entries = self._attempts.get(key)
+            if entries is not None:
+                while entries and current - entries[0] >= self.window_seconds:
+                    entries.popleft()
+                if not entries:
+                    self._attempts.pop(key, None)
+
+
+login_rate_limiter = LoginRateLimiter()
+
+
+def _login_client_ip(request: Request) -> str:
+    peer = request.client.host if request.client is not None else "unknown"
+    try:
+        peer_address = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+
+    trusted_networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw_network in os.getenv("UIAGENT_TRUSTED_PROXY_CIDRS", "").split(","):
+        value = raw_network.strip()
+        if not value:
+            continue
+        try:
+            trusted_networks.append(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            _LOGGER.error("invalid UIAGENT_TRUSTED_PROXY_CIDRS entry ignored")
+    if not any(peer_address in network for network in trusted_networks):
+        return peer_address.compressed
+
+    forwarded = request.headers.get("x-real-ip", "").strip()
+    try:
+        return ipaddress.ip_address(forwarded).compressed
+    except ValueError:
+        return peer_address.compressed
 
 
 class APIError(Exception):
@@ -147,8 +231,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _role_satisfies(actual: str, required: str) -> bool:
-    rank = {"operator": 1, "designer": 2, "admin": 3}
-    return rank.get(actual, 0) >= rank.get(required, 99)
+    return actual in {"admin", "operator"} and required == "operator" and actual == "operator"
 
 
 def _require_scheme_if_match(request: Request) -> int:
@@ -310,31 +393,175 @@ async def _maybe_aggregate() -> None:
             await asyncio.sleep(0)
 
 
+def _activate_scheme(current: Scheme) -> None:
+    global scheme, queues, variables, engine, frame_store
+    scheme_uuid = UUID(current.scheme_id)
+    previous_engine = engine
+    frame_seq = previous_engine.frame_seq if previous_engine is not None and previous_engine.scheme.scheme_id == current.scheme_id else 0
+    if previous_engine is not None:
+        previous_engine.close()
+    scheme = current
+    queues = {}
+    max_image_rows = 10
+    for item in current.project.get("dataQueues", []):
+        queue_uuid = str(uuid5(scheme_uuid, "queue/" + str(item["id"])))
+        image_rows = int(item.get("imageRows", 10))
+        max_image_rows = max(max_image_rows, image_rows)
+        queues[str(item["id"])] = DataQueue(str(item["id"]), int(item.get("cacheRows", 256)), image_rows, queue_uuid)
+    frame_store = FrameStore(image_rows=max_image_rows)
+    events.clear()
+    variables = VariableStore({
+        str(item["name"]): int(item.get("initialValue", 0)) if item.get("type") == "int" else item.get("initialValue")
+        for item in current.project.get("globalVariables", [])
+    })
+    engine = EngineService(current, variables, queues, frame_store, _broadcast, tcp_server, frame_seq=frame_seq)
+    if tcp_server:
+        tcp_server.events = current.project.get("communicationReceiveEvents", [])
+        tcp_server.triggers = current.project.get("communicationTriggers", [])
+
+
+def _find_legacy_scheme_source(scheme_id: str) -> tuple[Scheme, str] | None:
+    roots = (Path(__file__).resolve().parents[3] / "examples", Path("/app/examples"))
+    visited: set[Path] = set()
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved in visited or not resolved.is_dir():
+            continue
+        visited.add(resolved)
+        for candidate in sorted(resolved.glob("*.improject")):
+            try:
+                restored = import_scheme(candidate)
+            except (OSError, SchemeError, ValueError):
+                continue
+            if restored.scheme_id == scheme_id:
+                return restored, candidate.name
+    return None
+
+
+def _restore_registered_scheme(registry: SchemeRegistryStore) -> Scheme | None:
+    documents = document_store()
+    record = registry.active()
+    if record is not None:
+        try:
+            restored = import_scheme(record["source"])
+            if restored.scheme_id != record["schemeId"] or restored.source_sha256 != record["sourceSha256"]:
+                raise SchemeError("stored scheme identity or checksum mismatch")
+        except (SchemeError, ValueError, TypeError) as exc:
+            _LOGGER.error("stored scheme registry entry is invalid code=SCHEME_REGISTRY_INVALID detail=%s", str(exc)[:160])
+            registry.delete(str(record["schemeId"]))
+            return None
+        document_id = record["documentId"]
+        existing_documents: list[dict[str, Any]] = []
+        if document_id:
+            try:
+                bound_document = documents.get(document_id)
+            except StoreError:
+                bound_document = None
+            if bound_document is not None and bound_document.get("schemeId") == restored.scheme_id:
+                return restored
+            existing_documents = documents.list(restored.scheme_id)
+            if not existing_documents:
+                _LOGGER.warning("stored scheme registration removed because its bound document is missing scheme_id=%s", restored.scheme_id)
+                registry.delete(restored.scheme_id)
+                return None
+            document_id = existing_documents[0]["documentId"]
+            registry.bind_document(restored.scheme_id, document_id)
+        else:
+            existing_documents = documents.list(restored.scheme_id)
+        if not document_id and existing_documents:
+            registry.bind_document(restored.scheme_id, existing_documents[0]["documentId"])
+        return restored
+
+    for scheme_id in documents.list_scheme_ids():
+        source = _find_legacy_scheme_source(scheme_id)
+        if source is None:
+            continue
+        restored, filename = source
+        matching_documents = documents.list(scheme_id)
+        registry.save_active(
+            restored,
+            source_filename=filename,
+            document_id=matching_documents[0]["documentId"] if matching_documents else None,
+        )
+        _LOGGER.info("legacy scheme registry recovered from packaged project scheme_id=%s", scheme_id)
+        return restored
+    if documents.list_scheme_ids():
+        _LOGGER.warning("legacy documents exist but no matching packaged project is available for scheme recovery")
+    return None
+
+
+def _persist_document_binding(document_id: str) -> None:
+    if scheme_registry is None:
+        return
+    try:
+        document = document_store().get(document_id)
+        document_scheme_id = str(document.get("schemeId", ""))
+        if document_scheme_id:
+            scheme_registry.bind_document(document_scheme_id, document_id)
+    except (StoreError, OSError, sqlite3.Error) as exc:
+        _LOGGER.warning("scheme document binding update failed code=SCHEME_BINDING_WRITE detail=%s", str(exc)[:160])
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    global tcp_server, gateway_settings, gateway_revision, gateway_source
+    global tcp_server, gateway_settings, gateway_revision, gateway_source, gateway_metadata, gateway_config_error
+    global scheme, scheme_registry, engine, queues, variables, frame_store
+    if engine is not None:
+        engine.close()
+    scheme = None
+    engine = None
+    queues = {}
+    variables = VariableStore()
+    frame_store = FrameStore()
+    sessions.initialize()
     base_url = os.getenv("UIAGENT_LLM_BASE_URL", "").strip()
     api_key = os.getenv("UIAGENT_LLM_API_KEY", "")
-    if base_url and api_key and os.getenv("UIAGENT_LLM_MODEL", "").strip():
+    model = os.getenv("UIAGENT_LLM_MODEL", "").strip()
+    gateway_settings = None
+    gateway_revision = 0
+    gateway_source = "none"
+    gateway_metadata = {}
+    gateway_config_error = None
+    if base_url or api_key or model:
         try:
+            if not (base_url and api_key and model):
+                raise GatewayError("GATEWAY_CONFIG_INVALID")
             gateway_settings = parse_settings(
                 base_url,
-                os.getenv("UIAGENT_LLM_MODEL", ""),
+                model,
                 api_key,
                 os.getenv("UIAGENT_LLM_ALLOWED_HOSTS", "").split(","),
                 allow_loopback=os.getenv("UIAGENT_LLM_ALLOW_LOOPBACK", "false").casefold() == "true",
-                timeout_seconds=float(os.getenv("UIAGENT_LLM_TIMEOUT_SECONDS", "15")),
+                timeout_seconds=float(os.getenv("UIAGENT_LLM_TIMEOUT_SECONDS", "50")),
                 max_tokens=int(os.getenv("UIAGENT_LLM_MAX_TOKENS", "2048")),
             )
             gateway_revision = 1
             gateway_source = "environment"
-        except (GatewayError, ValueError):
+        except (GatewayError, ValueError) as exc:
             gateway_settings = None
+            code = getattr(exc, "code", "GATEWAY_CONFIG_INVALID")
+            if code == "GATEWAY_SCHEME_DENIED" and base_url.lower().startswith("http://"):
+                message = "非回环 HTTP 网关主机需要加入 UIAGENT_LLM_ALLOWED_HOSTS，或将 Base URL 改为 HTTPS。"
+            elif code == "GATEWAY_HOST_NOT_ALLOWED":
+                message = "网关主机未通过 SSRF 白名单校验，请检查 UIAGENT_LLM_ALLOWED_HOSTS。"
+            elif code == "GATEWAY_CONFIG_INVALID":
+                message = "网关配置不完整或参数无效，请核对 Base URL、Model、API Key 与超时设置。"
+            else:
+                message = "网关配置未通过安全校验，请检查 Base URL、允许主机和回环访问设置。"
+            gateway_config_error = {"code": code, "message": message}
+            _LOGGER.error("environment LLM gateway configuration disabled code=%s message=%s", code, message)
     host = os.getenv("UIAGENT_TCP_BIND_HOST", "127.0.0.1")
     port = int(os.getenv("UIAGENT_TCP_BIND_PORT", "15088"))
     tcp_server = TcpServer([], [], on_trigger=_tcp_trigger, host=host, port=port)
     if os.getenv("UIAGENT_START_TCP", "1") == "1":
         await tcp_server.start()
+    scheme_registry = SchemeRegistryStore(default_data_dir() / "schemes.sqlite3")
+    restored_scheme = _restore_registered_scheme(scheme_registry)
+    if restored_scheme is not None:
+        _activate_scheme(restored_scheme)
     try:
         yield
     finally:
@@ -347,14 +574,16 @@ app.include_router(
     document_router(
         _runtime_manifest,
         _broadcast,
-        require_designer=lambda request: _require_session(request, roles={"admin", "designer"}, csrf=True),
+        require_operator=lambda request: _require_session(request, roles={"operator"}, csrf=True),
+        on_document_saved=_persist_document_binding,
     )
 )
 
 
 @app.middleware("http")
 async def authenticate_mutations(request: Request, call_next: Any) -> Response:
-    if request.url.path.startswith("/api/v1/") and request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path != "/api/v1/session/login":
+    path = request.url.path
+    if path.startswith("/api/v1/") and path not in {"/api/v1/health", "/api/v1/session/login", "/api/v1/session/token", "/api/v1/token"}:
         cookie_token = request.cookies.get(SESSION_COOKIE)
         cookie = sessions.get(cookie_token)
         bearer = sessions.by_bearer(_bearer(request))
@@ -363,7 +592,12 @@ async def authenticate_mutations(request: Request, call_next: Any) -> Response:
         current = cookie or bearer
         if current is None:
             return _error_response(request, 401, "UNAUTHENTICATED", "authentication required")
-        if cookie is not None and not hmac.compare_digest(request.headers.get("x-csrf-token", ""), current.csrf_token):
+        if path.startswith(("/api/v1/admin/", "/api/v1/agent/gateway")):
+            if current.role != "admin":
+                return _error_response(request, 403, "FORBIDDEN", "administrator role required")
+        elif not path.startswith("/api/v1/session") and current.role != "operator":
+            return _error_response(request, 403, "FORBIDDEN", "operator role required")
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and cookie is not None and not hmac.compare_digest(request.headers.get("x-csrf-token", ""), current.csrf_token):
             return _error_response(request, 403, "CSRF_INVALID", "csrf token is invalid")
     return cast(Response, await call_next(request))
 
@@ -407,13 +641,15 @@ async def health() -> dict[str, Any]:
 async def get_session(request: Request, response: Response) -> dict[str, Any]:
     session = _request_session(request)
     if session is None:
-        session = sessions.create("operator")
-        response.set_cookie(SESSION_COOKIE, session.cookie_token, httponly=True, samesite="strict", secure=os.getenv("UIAGENT_SESSION_SECURE", "false").casefold() == "true")
+        _raise(401, "UNAUTHENTICATED", "authentication required")
     return sessions.public(session)
 
 
+@app.post("/api/v1/token")
+@app.post("/api/v1/session/token")
 @app.post("/api/v1/session/login")
-async def login(request: Request, response: Response) -> dict[str, Any]:
+async def login(request: Request, response: Response) -> Any:
+    client_ip = _login_client_ip(request)
     try:
         payload = await request.json()
     except (ValueError, UnicodeDecodeError):
@@ -422,13 +658,20 @@ async def login(request: Request, response: Response) -> dict[str, Any]:
         _raise(422, "LOGIN_INVALID", "login payload is invalid")
     username = payload.get("username")
     password = payload.get("password")
-    role = payload.get("role", "operator")
-    if not isinstance(username, str) or not isinstance(password, str) or not isinstance(role, str):
+    requested_role = payload.get("role")
+    if not isinstance(username, str) or not isinstance(password, str) or (requested_role is not None and not isinstance(requested_role, str)):
         _raise(422, "LOGIN_INVALID", "login payload is invalid")
+    rate_limit = login_rate_limiter.check(client_ip, username)
+    if rate_limit is not None:
+        limited = _error_response(request, 429, "LOGIN_RATE_LIMITED", "too many login attempts")
+        limited.headers["Retry-After"] = str(rate_limit)
+        return limited
     previous_session = sessions.get(request.cookies.get(SESSION_COOKIE))
-    session = sessions.authenticate_login(username, password, role)
+    session = await asyncio.to_thread(sessions.authenticate_login, username, password, requested_role)
     if session is None:
+        login_rate_limiter.record_failure(client_ip, username)
         _raise(401, "LOGIN_FAILED", "login failed")
+    login_rate_limiter.record_success(username)
     if previous_session is not None:
         sessions.revoke(previous_session)
         await _close_session_websockets(previous_session.session_id, code=4401)
@@ -444,6 +687,118 @@ async def logout(request: Request) -> Response:
     out = Response(status_code=204)
     out.delete_cookie(SESSION_COOKIE)
     return out
+
+
+def _account_id(value: str) -> int:
+    try:
+        account_id = int(value)
+    except (TypeError, ValueError):
+        _raise(422, "ACCOUNT_ID_INVALID", "account id is invalid")
+    if account_id < 1:
+        _raise(422, "ACCOUNT_ID_INVALID", "account id is invalid")
+    return account_id
+
+
+async def _revoke_account_sessions(account_id: int) -> None:
+    for old_session in sessions.revoke_account(account_id):
+        await _close_session_websockets(old_session.session_id, code=4401)
+
+
+@app.get("/api/v1/admin/users")
+async def list_admin_users(request: Request) -> dict[str, Any]:
+    _require_session(request, roles={"admin"})
+    return {"items": [account.public() for account in sessions.accounts.list()]}
+
+
+@app.post("/api/v1/admin/users", status_code=201)
+async def create_admin_user(request: Request) -> dict[str, Any]:
+    _require_session(request, roles={"admin"}, csrf=True)
+    try:
+        payload = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        _raise(422, "ACCOUNT_INVALID", "account payload must be valid JSON")
+    allowed = {"username", "displayName", "role", "password", "initialPassword"}
+    if not isinstance(payload, dict) or set(payload) - allowed or not isinstance(payload.get("username"), str):
+        _raise(422, "ACCOUNT_INVALID", "account payload is invalid")
+    password = payload.get("password", payload.get("initialPassword"))
+    if not isinstance(password, str):
+        _raise(422, "ACCOUNT_PASSWORD_REQUIRED", "initial password is required")
+    display_name = payload.get("displayName", payload["username"])
+    role = payload.get("role", "operator")
+    if not isinstance(display_name, str) or not isinstance(role, str):
+        _raise(422, "ACCOUNT_INVALID", "account fields are invalid")
+    try:
+        account = sessions.accounts.create(payload["username"], display_name, role, password)
+    except ValueError as exc:
+        _raise(409 if "exists" in str(exc) else 422, "ACCOUNT_INVALID", str(exc))
+    return account.public()
+
+
+@app.patch("/api/v1/admin/users/{user_id}")
+async def update_admin_user(user_id: str, request: Request) -> dict[str, Any]:
+    current_session = _require_session(request, roles={"admin"}, csrf=True)
+    account_id = _account_id(user_id)
+    if current_session.account_id == account_id:
+        # A self role change is allowed only when another enabled administrator
+        # remains; self disable is always rejected to avoid locking out the UI.
+        try:
+            raw_self = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            _raise(422, "ACCOUNT_INVALID", "account payload must be valid JSON")
+        if isinstance(raw_self, dict) and raw_self.get("enabled") is False:
+            _raise(409, "SELF_DISABLE_FORBIDDEN", "an administrator cannot disable the current account")
+    else:
+        try:
+            raw_self = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            _raise(422, "ACCOUNT_INVALID", "account payload must be valid JSON")
+    payload = raw_self
+    allowed = {"displayName", "role", "enabled", "password", "resetPassword"}
+    if not isinstance(payload, dict) or not payload or set(payload) - allowed:
+        _raise(422, "ACCOUNT_INVALID", "account patch is invalid")
+    display_name = payload.get("displayName")
+    role = payload.get("role")
+    enabled = payload.get("enabled")
+    password = payload.get("password", payload.get("resetPassword"))
+    if display_name is not None and not isinstance(display_name, str):
+        _raise(422, "ACCOUNT_INVALID", "displayName is invalid")
+    if role is not None and not isinstance(role, str):
+        _raise(422, "ACCOUNT_INVALID", "role is invalid")
+    if enabled is not None and not isinstance(enabled, bool):
+        _raise(422, "ACCOUNT_INVALID", "enabled is invalid")
+    if password is not None and not isinstance(password, str):
+        _raise(422, "ACCOUNT_INVALID", "password is invalid")
+    try:
+        account, revoke = sessions.accounts.update(
+            account_id,
+            display_name=display_name,
+            role=role,
+            enabled=enabled,
+            password=password,
+        )
+    except KeyError:
+        _raise(404, "ACCOUNT_NOT_FOUND", "account not found")
+    except ValueError as exc:
+        _raise(409 if "last enabled" in str(exc) else 422, "ACCOUNT_INVALID", str(exc))
+    if revoke:
+        await _revoke_account_sessions(account_id)
+    return account.public()
+
+
+@app.delete("/api/v1/admin/users/{user_id}", status_code=204)
+async def delete_admin_user(user_id: str, request: Request) -> Response:
+    current_session = _require_session(request, roles={"admin"}, csrf=True)
+    account_id = _account_id(user_id)
+    if current_session.account_id == account_id:
+        _raise(409, "SELF_DELETE_FORBIDDEN", "an administrator cannot delete the current account")
+    try:
+        sessions.accounts.delete(account_id)
+    except KeyError:
+        _raise(404, "ACCOUNT_NOT_FOUND", "account not found")
+    except ValueError as exc:
+        _raise(409, "ACCOUNT_INVALID", str(exc))
+    await _revoke_account_sessions(account_id)
+    return Response(status_code=204)
 
 
 @app.get("/api/v1/roles")
@@ -466,16 +821,27 @@ def _resolve_gateway_allowed_hosts(payload: dict[str, Any]) -> list[str]:
 
 
 @app.get("/api/v1/agent/gateway/status")
+@app.get("/api/v1/agent/gateway")
 async def gateway_status(request: Request) -> dict[str, Any]:
     _require_session(request, roles={"admin"})
     current = gateway_settings
-    return {"configured": current is not None, "source": gateway_source, "baseUrlDisplay": current.display_url if current else gateway_metadata.get("baseUrlDisplay", ""), "model": current.model if current else gateway_metadata.get("model", ""), "revision": gateway_revision}
+    return {
+        "configured": current is not None,
+        "source": gateway_source,
+        "baseUrl": current.base_url if current else gateway_metadata.get("baseUrl", ""),
+        "baseUrlDisplay": current.display_url if current else gateway_metadata.get("baseUrlDisplay", ""),
+        "model": current.model if current else gateway_metadata.get("model", ""),
+        "allowedHosts": list(current.allowed_hosts) if current else gateway_metadata.get("allowedHosts", []),
+        "apiKeyConfigured": bool(current and current.api_key),
+        "revision": gateway_revision,
+        "configError": gateway_config_error,
+    }
 
 
 @app.put("/api/v1/agent/gateway")
 async def put_gateway(request: Request) -> dict[str, Any]:
     _require_session(request, roles={"admin"}, csrf=True)
-    global gateway_settings, gateway_revision, gateway_source, gateway_metadata
+    global gateway_settings, gateway_revision, gateway_source, gateway_metadata, gateway_config_error
     try:
         payload = await request.json()
     except (ValueError, UnicodeDecodeError):
@@ -511,7 +877,7 @@ async def put_gateway(request: Request) -> dict[str, Any]:
             api_key,
             hosts,
             allow_loopback=allow_loopback,
-            timeout_seconds=float(os.getenv("UIAGENT_LLM_TIMEOUT_SECONDS", "15")),
+            timeout_seconds=float(os.getenv("UIAGENT_LLM_TIMEOUT_SECONDS", "50")),
             max_tokens=int(os.getenv("UIAGENT_LLM_MAX_TOKENS", "2048")),
         )
         await validate_destination(candidate)
@@ -522,17 +888,25 @@ async def put_gateway(request: Request) -> dict[str, Any]:
     gateway_settings = candidate
     gateway_revision += 1
     gateway_source = "memory"
-    gateway_metadata = {"baseUrlDisplay": candidate.display_url, "model": candidate.model}
+    gateway_config_error = None
+    gateway_metadata = {
+        "baseUrl": candidate.base_url,
+        "baseUrlDisplay": candidate.display_url,
+        "model": candidate.model,
+        "allowedHosts": list(candidate.allowed_hosts),
+    }
     return {"revision": gateway_revision, "configured": True, "baseUrlDisplay": candidate.display_url, "model": candidate.model}
 
 
 @app.delete("/api/v1/agent/gateway", status_code=204)
 async def delete_gateway(request: Request) -> Response:
     _require_session(request, roles={"admin"}, csrf=True)
-    global gateway_settings, gateway_revision, gateway_source
+    global gateway_settings, gateway_revision, gateway_source, gateway_metadata, gateway_config_error
     gateway_settings = None
     gateway_revision += 1
     gateway_source = "none"
+    gateway_metadata = {}
+    gateway_config_error = None
     return Response(status_code=204)
 
 
@@ -569,7 +943,7 @@ async def test_gateway(request: Request) -> dict[str, Any]:
             api_key,
             hosts,
             allow_loopback=os.getenv("UIAGENT_LLM_ALLOW_LOOPBACK", "false").casefold() == "true",
-            timeout_seconds=float(os.getenv("UIAGENT_LLM_TIMEOUT_SECONDS", "15")),
+            timeout_seconds=float(os.getenv("UIAGENT_LLM_TIMEOUT_SECONDS", "50")),
             max_tokens=int(os.getenv("UIAGENT_LLM_MAX_TOKENS", "2048")),
         )
         return await test_connection(candidate)
@@ -584,7 +958,7 @@ async def test_gateway(request: Request) -> dict[str, Any]:
 
 @app.post("/api/v1/agent/chat")
 async def agent_chat(request: Request) -> dict[str, Any]:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     if scheme is None:
         _raise(503, "NOT_READY", "no scheme has been imported")
     try:
@@ -601,11 +975,14 @@ async def agent_chat(request: Request) -> dict[str, Any]:
             gateway_settings,
             manifest=_runtime_manifest(scheme.scheme_id),
             publish=_broadcast,
+            is_disconnected=request.is_disconnected,
         )
     except ChatError as exc:
         status = (
             504
             if exc.code == "GATEWAY_TIMEOUT"
+            else 502
+            if exc.code in {"GATEWAY_UPSTREAM_ERROR", "GATEWAY_CONNECTION_FAILED"}
             else 409
             if exc.code in {"DOCUMENT_REVISION_CONFLICT", "SCHEME_REVISION_CONFLICT"}
             else 403
@@ -660,10 +1037,10 @@ async def ready() -> dict[str, Any]:
 
 @app.post("/api/v1/schemes/import")
 async def import_route(request: Request, response: Response) -> dict[str, Any]:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
-    global scheme, queues, variables, engine, frame_store
+    _require_session(request, roles={"operator"}, csrf=True)
     content_type = request.headers.get("content-type", "")
     multipart = content_type.startswith("multipart/")
+    source_filename = "import.improject"
     try:
         if multipart:
             form = await request.form()
@@ -672,46 +1049,37 @@ async def import_route(request: Request, response: Response) -> dict[str, Any]:
                 _raise(422, "FILE_REQUIRED", "multipart field 'file' is required")
             try:
                 data = await upload.read(10 * 1024 * 1024 + 1)
+                source_filename = upload.filename or source_filename
             finally:
                 await upload.close()
         else:
             payload = await request.json()
             data = base64.b64decode(payload.get("content", ""), validate=True)
+            if isinstance(payload.get("filename"), str):
+                source_filename = payload["filename"]
         if len(data) > 10 * 1024 * 1024:
             _raise(413, "SCHEME_TOO_LARGE", "scheme exceeds 10 MiB")
         imported = import_scheme(data)
         diagnostics = imported.validate()
         if any(item.get("severity") == "error" for item in diagnostics):
             _raise(422, "SCHEME_INVALID", "scheme has blocking diagnostics", diagnostics=diagnostics)
-        scheme = imported
+        existing_documents = document_store().list(imported.scheme_id)
+        if scheme_registry is not None:
+            scheme_registry.save_active(
+                imported,
+                source_filename=source_filename,
+                document_id=existing_documents[0]["documentId"] if existing_documents else None,
+            )
+        _activate_scheme(imported)
         for key in tuple(stats_clear_results):
-            if key[0] == scheme.scheme_id:
+            if key[0] == imported.scheme_id:
                 stats_clear_results.pop(key, None)
         for key in tuple(trigger_idempotency_results):
-            if key[0] == scheme.scheme_id:
+            if key[0] == imported.scheme_id:
                 trigger_idempotency_results.pop(key, None)
-        path_mapper_mappings.pop(scheme.scheme_id, None)
-        scheme_uuid = UUID(scheme.scheme_id)
-        queues = {}
-        max_image_rows = 10
-        for item in scheme.project.get("dataQueues", []):
-            queue_uuid = str(uuid5(scheme_uuid, "queue/" + str(item["id"])))
-            image_rows = int(item.get("imageRows", 10))
-            max_image_rows = max(max_image_rows, image_rows)
-            queues[str(item["id"])] = DataQueue(str(item["id"]), int(item.get("cacheRows", 256)), image_rows, queue_uuid)
-        frame_store = FrameStore(image_rows=max_image_rows)
-        events.clear()
-        variables = VariableStore({str(item["name"]): int(item.get("initialValue", 0)) if item.get("type") == "int" else item.get("initialValue") for item in scheme.project.get("globalVariables", [])})
-        previous_engine = engine
-        frame_seq = previous_engine.frame_seq if previous_engine is not None and previous_engine.scheme.scheme_id == scheme.scheme_id else 0
-        engine = EngineService(scheme, variables, queues, frame_store, _broadcast, tcp_server, frame_seq=frame_seq)
-        if previous_engine is not None:
-            previous_engine.close()
-        if tcp_server:
-            tcp_server.events = scheme.project.get("communicationReceiveEvents", [])
-            tcp_server.triggers = scheme.project.get("communicationTriggers", [])
+        path_mapper_mappings.pop(imported.scheme_id, None)
         response.status_code = 201 if multipart else 200
-        return {"schemeId": scheme.scheme_id, "revision": 1, "counts": scheme.counts(), "manifest": scheme.manifest(), "diagnostics": diagnostics}
+        return {"schemeId": imported.scheme_id, "revision": engine.scheme_revision if engine else 1, "counts": imported.counts(), "manifest": _runtime_manifest(imported.scheme_id), "diagnostics": diagnostics}
     except APIError:
         raise
     except (SchemeError, ValueError, json.JSONDecodeError) as exc:
@@ -1099,7 +1467,7 @@ async def _run_preview(scheme_id: str, flow_id: str, authenticated: Session, pay
 
 @app.post("/api/v1/schemes/{scheme_id}/flows/{flow_id}/preview", status_code=202)
 async def preview(scheme_id: str, flow_id: str, request: Request) -> dict[str, Any]:
-    authenticated = _require_session(request, roles={"admin", "designer"}, csrf=True)
+    authenticated = _require_session(request, roles={"operator"}, csrf=True)
     try:
         payload = await request.json()
     except (ValueError, UnicodeDecodeError):
@@ -1114,7 +1482,7 @@ async def clear_stats(scheme_id: str, request: Request, payload: dict[str, Any] 
     _current(scheme_id)
     if engine is None:
         _raise(503, "NOT_READY", "engine is not ready")
-    _require_session(request, roles={"admin", "designer", "operator"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     if request.headers.get("idempotency-key") is None:
         _raise(422, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required")
     if not isinstance(payload, dict) or "expectedStatsEpoch" not in payload or type(payload.get("expectedStatsEpoch")) is not int:
@@ -1136,7 +1504,7 @@ async def patch_parameters(scheme_id: str, request: Request, payload: dict[str, 
     _current(scheme_id)
     if engine is None:
         _raise(503, "NOT_READY", "engine is not ready")
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     expected_scheme = payload.get("expectedSchemeRevision")
     expected_param = payload.get("expectedParameterRevision")
     if type(expected_scheme) is not int or type(expected_param) is not int:
@@ -1174,7 +1542,7 @@ async def reset_parameters(scheme_id: str, request: Request, payload: dict[str, 
     _current(scheme_id)
     if engine is None:
         _raise(503, "NOT_READY", "engine is not ready")
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     if not isinstance(payload, dict) or set(payload) - {"expectedSchemeRevision", "expectedParameterRevision", "scope", "target", "bindingId"}:
         _raise(422, "PARAMETER_RESET_INVALID", "reset payload contains unknown fields")
     expected_scheme = payload.get("expectedSchemeRevision")
@@ -1241,7 +1609,7 @@ async def retry_batch(scheme_id: str, batch_id: str, request: Request) -> dict[s
         _raise(404, "SCHEME_NOT_FOUND", "scheme not found")
     if engine is None:
         _raise(503, "NOT_READY", "engine is not ready")
-    _require_session(request, roles={"admin", "designer", "operator"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     try:
         payload = await request.json()
     except (ValueError, UnicodeDecodeError):
@@ -1277,7 +1645,7 @@ async def get_variables() -> dict[str, Any]:
 
 @app.post("/api/v1/variables/reset")
 async def reset_variables(request: Request) -> dict[str, Any]:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     return {"epoch": await variables.reset(), "variables": await variables.snapshot()}
 
 
@@ -1290,7 +1658,7 @@ async def get_queues() -> dict[str, Any]:
 
 @app.post("/api/v1/queues/reset")
 async def reset_queues(request: Request) -> dict[str, str]:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     for queue in queues.values():
         queue.clear()
     return {"status": "ok"}
@@ -1311,7 +1679,7 @@ async def _asset_response(data: bytes) -> dict[str, Any]:
 
 @app.post("/api/v1/schemes/{scheme_id}/assets", status_code=201)
 async def upload_scheme_asset(scheme_id: str, request: Request, file: UploadFile = File(...), assetSetId: str | None = Form(default=None)) -> dict[str, Any]:  # noqa: B008
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     form = await request.form()
     if len(form.getlist("assetSetId")) > 1:
@@ -1332,7 +1700,7 @@ async def upload_scheme_asset(scheme_id: str, request: Request, file: UploadFile
 
 @app.post("/api/v1/assets/upload", status_code=201)
 async def upload_asset(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:  # noqa: B008
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     try:
         data = await file.read(20 * 1024 * 1024 + 1)
     finally:
@@ -1363,7 +1731,7 @@ async def list_scheme_assets(scheme_id: str, request: Request, assetSetId: str |
 
 @app.delete("/api/v1/schemes/{scheme_id}/assets/{asset_id}", status_code=204)
 async def delete_scheme_asset(scheme_id: str, asset_id: str, request: Request) -> Response:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     _require_scheme_if_match(request)
     if asset_owners.get(asset_id) != scheme_id:
@@ -1480,6 +1848,9 @@ async def _websocket_loop(websocket: WebSocket, scheme_id: str | None = None) ->
     auth_session = cookie_session or bearer_session
     if auth_session is None:
         await websocket.close(code=4401)
+        return
+    if auth_session.role != "operator":
+        await websocket.close(code=4403)
         return
     await websocket.accept()
     if scheme_id is not None and (scheme is None or scheme.scheme_id != scheme_id):
@@ -1706,15 +2077,15 @@ async def websocket_scheme_endpoint(websocket: WebSocket, scheme_id: str) -> Non
     await _websocket_loop(websocket, scheme_id)
 
 
-def _validate_tcp_override(session: Session, raw: Any) -> dict[str, Any]:
+def _validate_tcp_override(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         _raise(422, "TCP_OVERRIDE_INVALID", "tcp override must be an object")
     host = raw.get("host")
     port = raw.get("port")
     if not isinstance(host, str) or not host.strip() or type(port) is not int or not 1 <= port <= 65535:
         _raise(422, "TCP_OVERRIDE_INVALID", "tcp override is invalid")
-    if not _is_loopback_host(host) and session.role != "admin":
-        _raise(403, "TCP_BINDING_DENIED", "non-loopback binding requires administrator approval")
+    if not _is_loopback_host(host):
+        _raise(403, "TCP_BINDING_DENIED", "non-loopback TCP bindings are not permitted in operator runtime settings")
     return {
         "host": host,
         "port": port,
@@ -1770,7 +2141,7 @@ async def get_settings(scheme_id: str, request: Request) -> dict[str, Any]:
 @app.put("/api/v1/schemes/{scheme_id}/settings")
 async def put_settings(scheme_id: str, request: Request, payload: dict[str, Any]) -> dict[str, Any]:
     global path_mapper
-    session = _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     expected = payload.get("expectedSchemeRevision")
     if type(expected) is not int:
@@ -1793,7 +2164,7 @@ async def put_settings(scheme_id: str, request: Request, payload: dict[str, Any]
         _raise(422, "SETTINGS_INVALID", "unknown settings field")
     validated_tcp: dict[str, Any] | None = None
     if payload.get("tcpOverride") is not None:
-        validated_tcp = _validate_tcp_override(session, payload["tcpOverride"])
+        validated_tcp = _validate_tcp_override(payload["tcpOverride"])
     raw_path_mapper = payload.get("pathMapper")
     stored_path_mapper: dict[str, Any] = {}
     if raw_path_mapper is not None:
@@ -1820,9 +2191,9 @@ async def put_settings(scheme_id: str, request: Request, payload: dict[str, Any]
 
 @app.put("/api/v1/schemes/{scheme_id}/tcp/override")
 async def put_tcp_override(scheme_id: str, request: Request, payload: dict[str, Any]) -> dict[str, Any]:
-    session = _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
-    validated_tcp = _validate_tcp_override(session, payload)
+    validated_tcp = _validate_tcp_override(payload)
     expected = payload.get("expectedSchemeRevision")
     if type(expected) is not int:
         _raise(422, "SCHEME_REVISION_REQUIRED", "expectedSchemeRevision integer is required")
@@ -1835,7 +2206,7 @@ async def put_tcp_override(scheme_id: str, request: Request, payload: dict[str, 
 
 @app.delete("/api/v1/schemes/{scheme_id}/tcp/override", status_code=204)
 async def delete_tcp_override(scheme_id: str, request: Request) -> Response:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     _require_scheme_if_match(request)
     tcp_overrides.pop(scheme_id, None)
@@ -1846,7 +2217,7 @@ async def delete_tcp_override(scheme_id: str, request: Request) -> Response:
 
 @app.post("/api/v1/surfaces/{surface_id}/actions", status_code=202)
 async def surface_action(surface_id: str, request: Request, payload: dict[str, Any]) -> dict[str, Any]:
-    session = _require_session(request, roles={"admin", "designer", "operator"}, csrf=True)
+    session = _require_session(request, roles={"operator"}, csrf=True)
     allowed = {"trigger.run", "stats.clear", "engine.stop", "param.propose", "param.reset", "param.preview"}
     action_name = payload.get("actionName")
     component_id = payload.get("componentId")
@@ -1869,8 +2240,8 @@ async def surface_action(surface_id: str, request: Request, payload: dict[str, A
     }
     if action_name not in allowed or not isinstance(component_id, str) or set(payload) - allowed_fields:
         _raise(403, "ACTION_NOT_ALLOWED", "surface action is not registered")
-    if action_name in {"param.propose", "param.reset", "param.preview"} and session.role not in {"admin", "designer"}:
-        _raise(403, "FORBIDDEN", "designer role required")
+    if action_name in {"param.propose", "param.reset", "param.preview"} and session.role not in {"operator"}:
+        _raise(403, "FORBIDDEN", "operator role required")
     if scheme is None:
         _raise(503, "NOT_READY", "no scheme has been imported")
     registered: dict[str, Any] | None = None
@@ -2011,7 +2382,7 @@ async def surface_action(surface_id: str, request: Request, payload: dict[str, A
 
 @app.post("/api/v1/schemes/{scheme_id}/assets/sets", status_code=201)
 async def create_asset_set(scheme_id: str, request: Request, payload: dict[str, Any]) -> dict[str, Any]:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     expected = payload.get("expectedSchemeRevision")
     if type(expected) is not int:
@@ -2028,7 +2399,7 @@ async def create_asset_set(scheme_id: str, request: Request, payload: dict[str, 
 
 @app.put("/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}")
 async def put_asset_set(scheme_id: str, asset_set_id: str, request: Request, payload: dict[str, Any]) -> dict[str, Any]:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     expected = payload.get("expectedSchemeRevision")
     if type(expected) is not int:
@@ -2047,7 +2418,7 @@ async def put_asset_set(scheme_id: str, asset_set_id: str, request: Request, pay
 
 @app.delete("/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}", status_code=204)
 async def delete_asset_set(scheme_id: str, asset_set_id: str, request: Request) -> Response:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     _require_scheme_if_match(request)
     item = asset_sets.get(asset_set_id)
@@ -2063,7 +2434,7 @@ async def delete_asset_set(scheme_id: str, asset_set_id: str, request: Request) 
 
 @app.put("/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}/assignment")
 async def assign_asset_set(scheme_id: str, asset_set_id: str, request: Request, payload: dict[str, Any]) -> dict[str, Any]:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     if asset_set_id not in asset_sets or asset_sets[asset_set_id]["schemeId"] != scheme_id:
         _raise(404, "ASSET_SET_NOT_FOUND", "asset set not found")
@@ -2083,7 +2454,7 @@ async def assign_asset_set(scheme_id: str, asset_set_id: str, request: Request, 
 
 @app.put("/api/v1/schemes/{scheme_id}/path-mapper")
 async def put_path_mapper(scheme_id: str, request: Request, payload: dict[str, Any]) -> dict[str, Any]:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     if engine is not None and engine.engine_state.value in {"Running", "SingleStep"}:
         _raise(409, "ENGINE_BUSY", "path mapper is referenced by an active run")
@@ -2106,7 +2477,7 @@ async def put_path_mapper(scheme_id: str, request: Request, payload: dict[str, A
 
 @app.delete("/api/v1/schemes/{scheme_id}/path-mapper")
 async def delete_path_mapper(scheme_id: str, request: Request) -> dict[str, Any]:
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     _require_scheme_if_match(request)
     if engine is not None and engine.engine_state.value in {"Running", "SingleStep"}:
@@ -2124,7 +2495,7 @@ async def delete_path_mapper(scheme_id: str, request: Request) -> dict[str, Any]
 @app.delete("/api/v1/schemes/{scheme_id}/path-mapper/{mapping_id}", status_code=204)
 async def delete_path_mapping(scheme_id: str, mapping_id: str, request: Request) -> Response:
     global path_mapper
-    _require_session(request, roles={"admin", "designer"}, csrf=True)
+    _require_session(request, roles={"operator"}, csrf=True)
     _current(scheme_id)
     _require_scheme_if_match(request)
     if engine is not None and engine.engine_state.value in {"Running", "SingleStep"}:

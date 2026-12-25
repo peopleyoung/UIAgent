@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { RenderSurface, useProcessor, VISION_CATALOG_ID } from './a2ui/catalog'
-import { initialState, reducer, type DocumentState, type GridItem } from './editor/document'
+import { createDemoDocument, initialState, reducer, type DocumentState, type GridItem } from './editor/document'
 import { createActionBridge } from './features/action-bridge'
 import { componentSchemas, type VisionComponentName } from './catalog/vision/schemas'
 import { createUuid } from './utils/uuid'
+import { AdminWorkspace } from './features/admin-workspace'
+import { LoginPage, type SessionInfo } from './features/auth'
+import { OnlineTuningPanel, type TuningNode, type WritableParameter } from './features/online-tuning'
+import { OperatorWorkspaceHeader } from './features/operator-workspace'
 
 type Manifest = {
   schemeId: string
   schemeRevision: number
+  parameterRevision?: number
+  statsEpoch?: number
   flows: { uuid: string; name: string; role: string }[]
-  nodes: { uuid: string; name: string; flowId: string; parameters: { key: string; writable: boolean }[] }[]
+  nodes: TuningNode[]
   triggers: { uuid: string; name: string; targetFlowIds: string[] }[]
 }
 type ApiDocument = {
@@ -28,7 +34,6 @@ type ApiDocument = {
 type SavedDocumentSummary = { documentId: string; name: string; revision: number }
 type VersionItem = { revision: number; createdAt?: string; operator?: string; summary?: string }
 type AgentMessage = { role: 'user' | 'assistant'; content: string }
-type SessionInfo = { sessionId: string; csrfToken: string; expiresAt: string; role: 'operator' | 'designer' | 'admin' }
 
 const STORAGE_KEY = 'uiagent.workspace.v1'
 
@@ -100,7 +105,8 @@ export default function App() {
   const [schemeEpoch, setSchemeEpoch] = useState(0)
   const [manifest, setManifest] = useState<Manifest | undefined>()
   const [savedDocuments, setSavedDocuments] = useState<SavedDocumentSummary[]>([])
-  const [activeTab, setActiveTab] = useState<'properties' | 'assistant'>('properties')
+  const [activeTab, setActiveTab] = useState<'properties' | 'assistant' | 'tuning'>('properties')
+  const [leftTab, setLeftTab] = useState<'structure' | 'components'>('structure')
   const [leftOpen, setLeftOpen] = useState(true)
   const [rightOpen, setRightOpen] = useState(true)
   const [status, setStatus] = useState('本地设计画布')
@@ -113,15 +119,15 @@ export default function App() {
   const [agentMessage, setAgentMessage] = useState('')
   const [agentMode, setAgentMode] = useState<'generate' | 'patch'>('generate')
   const [agentHistory, setAgentHistory] = useState<AgentMessage[]>([])
-  const [agentMeta, setAgentMeta] = useState<{ generationId?: string; repairRounds?: number; generator?: string; validation?: string }>({})
-  const [gatewayForm, setGatewayForm] = useState({ baseUrl: '', model: '', apiKey: '', allowedHosts: '' })
-  const [gatewayStatus, setGatewayStatus] = useState<{ configured: boolean; source?: string; baseUrlDisplay?: string; model?: string }>({ configured: false })
+  const [agentMeta, setAgentMeta] = useState<{ generationId?: string; repairRounds?: number; generator?: string; validation?: string; promptBytes?: number; promptTokens?: number; modelRequests?: number }>({})
   const [parameterRevision, setParameterRevision] = useState(1)
   const [statsEpoch, setStatsEpoch] = useState(0)
   const [previewFrame, setPreviewFrame] = useState<{ runId: string; frameId: string; okNg?: boolean; regionCount?: number } | undefined>()
-  const [loginForm, setLoginForm] = useState({ username: '', password: '', role: 'operator' as SessionInfo['role'] })
+  const [sessionChecked, setSessionChecked] = useState(false)
   const [retryId, setRetryId] = useState('')
   const [runtimeSettingsSummary, setRuntimeSettingsSummary] = useState('')
+  const [tuningDrafts, setTuningDrafts] = useState<Record<string, string>>({})
+  const [tuningStatus, setTuningStatus] = useState('')
 
   const stateRef = useRef(state)
   const processorHolder = useRef<ReturnType<typeof useProcessor> | null>(null)
@@ -135,10 +141,14 @@ export default function App() {
   useEffect(() => {
     let cancelled = false
     void fetch('/api/v1/session', { credentials: 'same-origin' }).then(async (response) => {
-      if (!response.ok) return
+      if (!response.ok) {
+        if (!cancelled) setSessionChecked(true)
+        return
+      }
       const value = await response.json() as SessionInfo
       if (!cancelled) setSession(value)
-    }).catch(() => undefined)
+      if (!cancelled) setSessionChecked(true)
+    }).catch(() => { if (!cancelled) setSessionChecked(true) })
     return () => { cancelled = true }
   }, [])
 
@@ -148,11 +158,29 @@ export default function App() {
     return fetch(input, { ...init, headers, credentials: 'same-origin' })
   }, [session?.csrfToken])
 
+  const syncRuntimeRevisions = useCallback((revisions: Partial<Pick<Manifest, 'schemeRevision' | 'parameterRevision' | 'statsEpoch'>>) => {
+    if (typeof revisions.schemeRevision === 'number') dispatch({ type: 'schemeRevision', revision: revisions.schemeRevision })
+    if (typeof revisions.parameterRevision === 'number') setParameterRevision(revisions.parameterRevision)
+    if (typeof revisions.statsEpoch === 'number') setStatsEpoch(revisions.statsEpoch)
+    const defined = Object.fromEntries(Object.entries(revisions).filter(([, value]) => typeof value === 'number')) as Partial<Pick<Manifest, 'schemeRevision' | 'parameterRevision' | 'statsEpoch'>>
+    if (Object.keys(defined).length) setManifest((current) => current ? { ...current, ...defined } : current)
+  }, [])
+
+  const reloadManifest = useCallback(async (targetSchemeId = schemeId): Promise<Manifest | undefined> => {
+    if (!targetSchemeId) return undefined
+    const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(targetSchemeId)}/manifest`)
+    if (!response.ok) return undefined
+    const current = await response.json() as Manifest
+    setManifest(current)
+    syncRuntimeRevisions(current)
+    return current
+  }, [apiFetch, schemeId, syncRuntimeRevisions])
+
   const handleActionError = useCallback((error: unknown) => {
     setStatus(error instanceof Error ? error.message : '操作执行失败')
   }, [])
 
-  const canDesign = session?.role === 'designer' || session?.role === 'admin'
+  const canDesign = session?.role === 'operator'
 
   const bridge = useCallback(
     createActionBridge(() => stateRef.current.doc, {
@@ -164,6 +192,10 @@ export default function App() {
       csrfToken: session?.csrfToken,
       getSchemeRevision: () => stateRef.current.doc.schemeRevision,
       getParameterRevision: () => parameterRevision,
+      refreshRevisions: async () => {
+        const current = await reloadManifest()
+        return current ? { schemeRevision: current.schemeRevision, parameterRevision: current.parameterRevision ?? 1, nodes: current.nodes } : undefined
+      },
       getStatsEpoch: () => statsEpoch,
       setParameterRevision,
       getSessionId: () => session?.sessionId ?? '',
@@ -178,7 +210,7 @@ export default function App() {
         if (surfaceId) processorHolder.current?.processMessages({ version: '1.0', updateDataModel: { surfaceId, path: `/parameters/${bindingId}`, value } })
       },
     }),
-    [schemeId, state.mode, sampleVariant, session?.csrfToken, session?.sessionId, session?.role, parameterRevision, statsEpoch],
+    [schemeId, state.mode, sampleVariant, session?.csrfToken, session?.sessionId, session?.role, parameterRevision, statsEpoch, reloadManifest],
   )
   const processor = useProcessor(bridge, handleActionError)
   processorHolder.current = processor
@@ -263,6 +295,7 @@ export default function App() {
   useEffect(() => {
     let cancelled = false
     const recover = async () => {
+      if (!session || session.role !== 'operator') return
       try {
         const persisted = readPersistedSelection()
         let sid = persisted.schemeId
@@ -279,6 +312,9 @@ export default function App() {
         if (!loadedManifest?.schemeId || cancelled) return
         setSchemeId(loadedManifest.schemeId)
         setManifest(loadedManifest)
+        setParameterRevision(loadedManifest.parameterRevision ?? 1)
+        setStatsEpoch(loadedManifest.statsEpoch ?? 0)
+        syncRuntimeRevisions(loadedManifest)
         const docs = await refreshSavedDocuments(loadedManifest.schemeId)
         if (cancelled) return
         const targetDocId = (persisted.documentId && docs.some((d) => d.documentId === persisted.documentId))
@@ -304,11 +340,11 @@ export default function App() {
     }
     void recover()
     return () => { cancelled = true }
-  }, [refreshSavedDocuments, setDocument])
+  }, [refreshSavedDocuments, setDocument, syncRuntimeRevisions, session?.sessionId, session?.role])
 
   // H2: Decouple WS lifecycle from surfaceId; perform granular DataModel updates.
   useEffect(() => {
-    if (!schemeId || !session?.sessionId) return
+    if (!schemeId || !session?.sessionId || session.role !== 'operator') return
     frameSequences.current.clear()
     const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/v1/schemes/${encodeURIComponent(schemeId)}`)
     socket.addEventListener('open', () => {
@@ -321,6 +357,11 @@ export default function App() {
     socket.addEventListener('message', (event) => {
       try {
         const message = JSON.parse(String(event.data)) as Record<string, unknown>
+        syncRuntimeRevisions({
+          schemeRevision: typeof message.schemeRevision === 'number' ? message.schemeRevision : undefined,
+          parameterRevision: typeof message.parameterRevision === 'number' ? message.parameterRevision : undefined,
+          statsEpoch: typeof message.statsEpoch === 'number' ? message.statsEpoch : undefined,
+        })
         if (message.preview === true) {
           if (message.previewSessionId === session.sessionId && message.type === 'frame.updated' && typeof message.frameId === 'string' && typeof message.runId === 'string') {
             const model = isPlainObject(message.dataModel) ? message.dataModel : undefined
@@ -333,7 +374,6 @@ export default function App() {
           }
           return
         }
-        if (typeof message.statsEpoch === 'number') setStatsEpoch(message.statsEpoch)
         const sid = activeSurfaceIdRef.current
         if (!sid || activeSurfaceEpochRef.current !== schemeEpoch || !processor.getSurface(sid)) return
 
@@ -401,7 +441,7 @@ export default function App() {
     })
     socket.addEventListener('close', () => setStatus((current) => current.startsWith('实时') ? '实时连接已关闭' : current))
     return () => socket.close(1000, 'scheme changed or unmounted')
-  }, [processor, schemeEpoch, schemeId, session?.sessionId])
+  }, [processor, schemeEpoch, schemeId, session?.sessionId, session?.role, syncRuntimeRevisions])
 
   // H5: Guard keyboard shortcuts with busy; decouple Ctrl+Z/Y from state.selected.
   useEffect(() => {
@@ -436,7 +476,7 @@ export default function App() {
   }, [busy, state.mode, state.selected])
 
   const openDefault = async () => {
-    if (!canDesign) { setStatus('当前角色无权生成默认页面，请登录 designer 或 admin'); return }
+    if (!canDesign) { setStatus('当前角色无权生成默认页面，请登录 operator'); return }
     if (!schemeId) { setStatus('请先导入 .improject 方案'); return }
     setBusy(true)
     try {
@@ -466,7 +506,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ schemeId, conversationId: state.doc.documentRevision ? state.doc.bindingSpec.documentId : undefined, message, messages: agentHistory.slice(-20), documentRevision: state.doc.documentRevision, mode: agentMode }),
       })
-      const result = await response.json() as { generationId?: string; conversationId?: string; documentRevision?: number; messages?: AgentMessage[]; repairRounds?: number; generator?: string; validation?: { valid?: boolean }; explanation?: string; error?: { message?: string } }
+      const result = await response.json() as { generationId?: string; conversationId?: string; documentRevision?: number; messages?: AgentMessage[]; repairRounds?: number; generator?: string; validation?: { valid?: boolean }; generationMeta?: { totalPromptBytes?: number; promptTokens?: number; modelRequests?: number }; explanation?: string; error?: { message?: string } }
       if (!response.ok) throw new Error(result.error?.message ?? 'UIAgent 对话失败')
       if (requestSequence !== agentRequestSequence.current || stateRef.current.doc.documentRevision !== expectedDocumentRevision) return
       let loadedDocument: ApiDocument | undefined
@@ -476,48 +516,13 @@ export default function App() {
       }
       if (requestSequence !== agentRequestSequence.current || stateRef.current.doc.documentRevision !== expectedDocumentRevision) return
       if (loadedDocument) setDocument(loadedDocument, manifest?.schemeRevision ?? 1)
-      setAgentMeta({ generationId: result.generationId, repairRounds: result.repairRounds, generator: result.generator, validation: result.validation?.valid ? '四道校验通过' : '校验失败' })
+      setAgentMeta({ generationId: result.generationId, repairRounds: result.repairRounds, generator: result.generator, validation: result.validation?.valid ? '四道校验通过' : '校验失败', promptBytes: result.generationMeta?.totalPromptBytes, promptTokens: result.generationMeta?.promptTokens, modelRequests: result.generationMeta?.modelRequests })
       setAgentHistory((items) => [...items, { role: 'assistant', content: result.explanation ?? result.messages?.at(-1)?.content ?? '页面已更新' }])
     } catch (error) {
       if (requestSequence !== agentRequestSequence.current) return
       setStatus(error instanceof Error ? error.message : 'UIAgent 对话失败')
       setAgentHistory((items) => [...items, { role: 'assistant', content: error instanceof Error ? error.message : '生成失败，旧文档保持不变' }])
     } finally { if (requestSequence === agentRequestSequence.current) setBusy(false) }
-  }
-
-  const loadGatewayStatus = useCallback(async () => {
-    if (session?.role !== 'admin') return
-    const response = await apiFetch('/api/v1/agent/gateway/status')
-    if (response.ok) setGatewayStatus(await response.json() as typeof gatewayStatus)
-  }, [apiFetch, session?.role])
-
-  useEffect(() => { void loadGatewayStatus() }, [loadGatewayStatus])
-
-  const saveGateway = async () => {
-    setBusy(true)
-    try {
-      const response = await apiFetch('/api/v1/agent/gateway', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: gatewayForm.baseUrl, model: gatewayForm.model, apiKey: gatewayForm.apiKey, allowedHosts: gatewayForm.allowedHosts.split(',').map((item) => item.trim()).filter(Boolean) }) })
-      const result = await response.json() as typeof gatewayStatus & { error?: { code?: string; message?: string } }
-      if (!response.ok) { setStatus(result.error?.message ?? `网关配置失败 (${result.error?.code ?? response.status})`); return }
-      setGatewayForm((value) => ({ ...value, apiKey: '' }))
-      setGatewayStatus(result)
-      setStatus('网关热配置已保存，API Key 已清空')
-    } catch (error) { setStatus(error instanceof Error ? error.message : '网关配置失败') } finally { setBusy(false) }
-  }
-
-  const testGateway = async () => {
-    setBusy(true)
-    try {
-      const response = await apiFetch('/api/v1/agent/gateway/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...gatewayForm, allowedHosts: gatewayForm.allowedHosts.split(',').map((item) => item.trim()).filter(Boolean) }) })
-      const result = await response.json() as { reachable?: boolean; errorCode?: string; latencyMs?: number; error?: { code?: string; message?: string } }
-      if (response.ok && result.reachable) {
-        setStatus(`网关连通 · ${result.latencyMs}ms`)
-      } else if (response.status === 403) {
-        setStatus(`网关目标被拒绝 (403 · ${result.error?.code ?? result.errorCode ?? 'FORBIDDEN'})`)
-      } else {
-        setStatus(`网关不可达 · ${result.error?.code ?? result.errorCode ?? response.status}`)
-      }
-    } catch (error) { setStatus(error instanceof Error ? error.message : '网关连通性检测失败') } finally { setBusy(false) }
   }
 
   const retryCommunication = async () => {
@@ -540,26 +545,97 @@ export default function App() {
     setRuntimeSettingsSummary(`v${result.schemeRevision ?? 1} · TCP ${tcp}`)
   }
 
-  const login = async () => {
-    const response = await fetch('/api/v1/session/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(loginForm) })
-    const result = await response.json() as SessionInfo & { error?: { message?: string } }
-    if (response.ok) { setSession(result); setLoginForm((value) => ({ ...value, password: '' })); setStatus(`已切换角色 · ${result.role}`) }
-    else setStatus(result.error?.message ?? '登录失败')
+  const setTuningDraft = (node: TuningNode, parameter: WritableParameter, value: string) => {
+    setTuningDrafts((current) => ({ ...current, [`${node.uuid}:${parameter.key}`]: value }))
   }
 
-  const clearGateway = async () => {
+  const parameterValue = (node: TuningNode, parameter: WritableParameter) => {
+    const raw = tuningDrafts[`${node.uuid}:${parameter.key}`] ?? String(parameter.current ?? '')
+    if (parameter.type === 'integer') return Number.isInteger(Number(raw)) ? Number(raw) : Number.NaN
+    if (parameter.type === 'number') return Number.isFinite(Number(raw)) ? Number(raw) : Number.NaN
+    if (parameter.type === 'boolean') return raw === 'true'
+    if (Array.isArray(parameter.enum) && typeof parameter.current === 'number') return Number(raw)
+    return raw
+  }
+
+  const applyTuningParameter = async (node: TuningNode, parameter: WritableParameter) => {
+    const value = parameterValue(node, parameter)
+    if (typeof value === 'number' && !Number.isFinite(value)) { setTuningStatus('请输入有效数值'); return }
+    if (!schemeId || !canDesign) return
     setBusy(true)
     try {
-      const response = await apiFetch('/api/v1/agent/gateway', { method: 'DELETE' })
-      if (response.status === 204 || response.ok) {
-        await response.text()
-        setGatewayStatus({ configured: false })
-        setStatus('网关热配置已清除')
-        return
+      let currentManifest = manifest
+      let currentParameterRevision = parameterRevision
+      let response: Response | undefined
+      let result: { parameterRevision?: number; accepted?: { value?: unknown }[]; error?: { message?: string } } = {}
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/parameters`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expectedSchemeRevision: currentManifest?.schemeRevision ?? state.doc.schemeRevision, expectedParameterRevision: currentParameterRevision, changes: [{ flowId: node.flowId, nodeId: node.uuid, key: parameter.key, value }] }),
+        })
+        result = await response.json() as typeof result
+        if (response.status !== 409 || attempt > 0) break
+        currentManifest = await reloadManifest()
+        const latestNode = currentManifest?.nodes.find((entry) => entry.uuid === node.uuid && entry.flowId === node.flowId)
+        if (!latestNode?.parameters.some((entry) => entry.key === parameter.key && entry.writable)) break
+        currentParameterRevision = currentManifest?.parameterRevision ?? 1
       }
-      const err = await response.json().catch(() => ({})) as { error?: { message?: string } }
-      setStatus(err.error?.message ?? `清除网关配置失败 (${response.status})`)
-    } catch (error) { setStatus(error instanceof Error ? error.message : '清除网关配置失败') } finally { setBusy(false) }
+      if (!response?.ok || !result.parameterRevision) { setTuningStatus(result.error?.message ?? '方案版本已变化，已同步最新版本，请重试'); return }
+      setParameterRevision(result.parameterRevision)
+      setManifest((current) => current ? { ...current, nodes: current.nodes.map((entry) => entry.uuid === node.uuid ? { ...entry, parameters: entry.parameters.map((item) => item.key === parameter.key ? { ...item, current: result.accepted?.[0]?.value ?? value } : item) } : entry) } : current)
+      setTuningDrafts((current) => { const next = { ...current }; delete next[`${node.uuid}:${parameter.key}`]; return next })
+      setTuningStatus(`${node.name} · ${parameter.label ?? parameter.key} 已下发，v${result.parameterRevision}`)
+    } catch (error) { setTuningStatus(error instanceof Error ? error.message : '参数下发失败') } finally { setBusy(false) }
+  }
+
+  const previewTuningNode = async (node: TuningNode) => {
+    if (!schemeId || !session?.sessionId) return
+    setBusy(true)
+    setTuningStatus(`${node.name} 独立试算中…`)
+    try {
+      const parameterOverrides = node.parameters.filter((parameter) => parameter.previewable && parameter.writable).map((parameter) => ({ nodeId: node.uuid, key: parameter.key, value: parameterValue(node, parameter) }))
+      const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/flows/${encodeURIComponent(node.flowId)}/preview`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parameterOverrides, sessionId: session.sessionId }),
+      })
+      const result = await response.json() as { previewRunId?: string; error?: { message?: string } }
+      if (!response.ok || !result.previewRunId) { setTuningStatus(result.error?.message ?? '独立试算失败'); return }
+      setPreviewFrame({ runId: result.previewRunId, frameId: '' })
+      setTuningStatus(`${node.name} 独立试算已受理 · ${result.previewRunId.slice(0, 12)}`)
+    } catch (error) { setTuningStatus(error instanceof Error ? error.message : '独立试算失败') } finally { setBusy(false) }
+  }
+
+  const executeAllFlows = async () => {
+    if (!schemeId || !manifest || !canDesign) return
+    setBusy(true)
+    try {
+      const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/flows/all/trigger`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': createUuid() },
+        body: JSON.stringify({ scope: 'all', variant: sampleVariant }),
+      })
+      const result = await response.json() as { runId?: string; error?: { message?: string } }
+      setStatus(response.ok ? `全局执行已受理 · ${result.runId?.slice(0, 12) ?? ''}` : result.error?.message ?? '全局执行失败')
+    } finally { setBusy(false) }
+  }
+
+  const loginFromPage = async (username: string, password: string): Promise<string | undefined> => {
+    const response = await fetch('/api/v1/session/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) })
+    const result = await response.json() as SessionInfo & { error?: { message?: string } }
+    if (!response.ok) return result.error?.message ?? '账号或密码错误'
+    setSession(result)
+    setSessionChecked(true)
+    setStatus(`已登录 · ${result.role}`)
+    return undefined
+  }
+
+  const logout = async () => {
+    if (session?.csrfToken) await apiFetch('/api/v1/session/logout', { method: 'POST' })
+    setSession(undefined)
+    setSessionChecked(true)
+    setSchemeId('')
+    setManifest(undefined)
+    setAgentHistory([])
   }
 
   const clearStatistics = async () => {
@@ -594,7 +670,7 @@ export default function App() {
   }
 
   const importScheme = async (file: File) => {
-    if (!canDesign) { setStatus('当前角色无权导入方案，请登录 designer 或 admin'); return }
+    if (!canDesign) { setStatus('当前角色无权导入方案，请登录 operator'); return }
     const form = new FormData(); form.set('file', file)
     const response = await apiFetch('/api/v1/schemes/import', { method: 'POST', body: form })
     const result = await response.json() as { schemeId?: string; manifest?: Manifest; error?: { message?: string } }
@@ -602,13 +678,40 @@ export default function App() {
     setSchemeEpoch((current) => current + 1)
     setSchemeId(result.schemeId)
     setManifest(result.manifest)
+    setParameterRevision(result.manifest.parameterRevision ?? 1)
+    setStatsEpoch(result.manifest.statsEpoch ?? 0)
+    syncRuntimeRevisions(result.manifest)
+    dispatch({ type: 'replace', doc: { ...createDemoDocument(), schemeRevision: result.manifest.schemeRevision } })
+    setSavedDocuments([])
     persistWorkspaceSelection(result.schemeId)
-    await refreshSavedDocuments(result.schemeId)
+    const documents = await refreshSavedDocuments(result.schemeId)
+    let loadedExistingDocument = false
+    const existingDocumentId = documents[0]?.documentId
+    if (existingDocumentId) {
+      const existingResponse = await apiFetch(`/api/v1/documents/${encodeURIComponent(existingDocumentId)}`)
+      if (existingResponse.ok) {
+        const existingDocument = await existingResponse.json() as ApiDocument
+        if (existingDocument.a2uiDocument && existingDocument.bindingSpec) {
+          setDocument(existingDocument, result.manifest.schemeRevision)
+          persistWorkspaceSelection(result.schemeId, existingDocumentId)
+          loadedExistingDocument = true
+        }
+      }
+    }
+    if (!loadedExistingDocument) {
+      const defaultResponse = await apiFetch(`/api/v1/schemes/${encodeURIComponent(result.schemeId)}/documents/default`, { method: 'POST' })
+      const defaultResult = await defaultResponse.json() as { document?: ApiDocument; error?: { message?: string } }
+      if (!defaultResponse.ok || !defaultResult.document) throw new Error(defaultResult.error?.message ?? '默认文档生成失败')
+      setDocument(defaultResult.document, result.manifest.schemeRevision)
+      const documentId = String(defaultResult.document.documentId ?? defaultResult.document.bindingSpec.documentId ?? '')
+      persistWorkspaceSelection(result.schemeId, documentId)
+      await refreshSavedDocuments(result.schemeId)
+    }
     setStatus(`${file.name} · ${result.manifest.flows.length} 个 Flow`)
   }
 
   const saveDocument = async () => {
-    if (!canDesign) { setStatus('当前角色无权保存设计文档，请登录 designer 或 admin'); return }
+    if (!canDesign) { setStatus('当前角色无权保存设计文档，请登录 operator'); return }
     if (!schemeId) { setStatus('导入方案后才能保存设计文档'); return }
     setBusy(true)
     try {
@@ -640,7 +743,7 @@ export default function App() {
   }
 
   const rollback = async (revision: number) => {
-    if (!canDesign) { setStatus('当前角色无权回滚版本，请登录 designer 或 admin'); return }
+    if (!canDesign) { setStatus('当前角色无权回滚版本，请登录 operator'); return }
     const docId = String(state.doc.bindingSpec.documentId)
     const response = await apiFetch(`/api/v1/documents/${encodeURIComponent(docId)}/rollback`, {
       method: 'POST',
@@ -673,7 +776,7 @@ export default function App() {
   }
 
   const importTemplate = async (file: File) => {
-    if (!canDesign) { setStatus('当前角色无权导入模板，请登录 designer 或 admin'); return }
+    if (!canDesign) { setStatus('当前角色无权导入模板，请登录 operator'); return }
     const form = new FormData(); form.set('file', file)
     const response = await apiFetch('/api/v1/templates/import', { method: 'POST', body: form })
     const result = await response.json() as { document?: ApiDocument; error?: { message?: string } }
@@ -698,44 +801,62 @@ export default function App() {
   )
   const currentDocId = String(state.doc.bindingSpec.documentId ?? '')
 
+  if (!sessionChecked) return <main className="auth-screen loading-screen"><div className="auth-loader">连接 UIAgent 控制台…</div></main>
+  if (!session) return <LoginPage onLogin={loginFromPage} />
+  if (session.role === 'admin') return <AdminWorkspace session={session} apiFetch={apiFetch} onLogout={logout} />
+
   return (
     <main className={`workspace ${state.mode}`}>
-      <header className="topbar">
-        <a className="brand" href="#home"><span className="brand-mark">UI</span><span><strong>UIAgent</strong><small>工业视觉编排工作台</small></span></a>
-        <div className="top-status"><i className={manifest ? 'online' : ''} /><span>{manifest ? `${manifest.flows.length} 个 Flow 已载入` : '引擎未连接'}</span><span className="status-divider" />{status}{session ? <span className="session-role">角色 · {session.role}</span> : null}</div>
-        <div className="toolbar">
-          <label className="sample-picker">仿真样本
-            <select aria-label="仿真样本" value={sampleVariant} onChange={(event) => setSampleVariant(event.target.value === 'ng' ? 'ng' : 'ok')}>
-              <option value="ok">OK 正常样本</option>
-              <option value="ng">NG 缺陷样本</option>
-            </select>
-          </label>
-          {state.mode === 'design' ? (
-            <>
-              <button type="button" className="drawer-toggle" onClick={() => setLeftOpen((v) => !v)} aria-label="切换方案浏览器">{leftOpen ? '收起左栏' : '方案栏'}</button>
-              <button type="button" className="drawer-toggle" onClick={() => setRightOpen((v) => !v)} aria-label="切换属性面板">{rightOpen ? '收起右栏' : '属性栏'}</button>
-              <label className="toolbar-button" title={canDesign ? undefined : '需要 designer 或 admin 角色'}>导入方案<input type="file" accept=".improject,application/json" disabled={!canDesign || busy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void importScheme(file).catch((error: unknown) => setStatus(error instanceof Error ? error.message : '方案导入失败')) }} /></label>
-              <button onClick={() => void openDefault()} disabled={busy || !schemeId || !canDesign} title={canDesign ? undefined : '需要 designer 或 admin 角色'}>加载默认页面</button>
-              <button onClick={() => dispatch({ type: 'undo' })} disabled={!state.undo.length || busy} title="撤销 Ctrl+Z">撤销</button>
-              <button onClick={() => dispatch({ type: 'redo' })} disabled={!state.redo.length || busy} title="重做 Ctrl+Shift+Z">重做</button>
-              <button className="primary" onClick={() => void saveDocument()} disabled={busy || !schemeId || !canDesign} title={canDesign ? undefined : '需要 designer 或 admin 角色'}>保存设计</button>
-              <button onClick={() => void showVersions()} disabled={busy}>版本</button>
-              <button onClick={() => void exportTemplate()} disabled={busy}>导出</button>
-              <button onClick={() => void exportScheme()} disabled={busy || !schemeId}>导出 .improject</button>
-              <button onClick={() => void clearStatistics()} disabled={busy || !schemeId}>清零统计</button>
-              <details className="role-switch"><summary>通信 / 设置</summary><input aria-label="重试报文 ID" placeholder="retryId" value={retryId} onChange={(event) => setRetryId(event.target.value)} /><button type="button" disabled={!schemeId || !retryId.trim()} onClick={() => void retryCommunication()}>重发报文</button><button type="button" disabled={!schemeId} onClick={() => void loadRuntimeSettings()}>查看运行设置</button>{runtimeSettingsSummary ? <small>{runtimeSettingsSummary}</small> : null}</details>
-              <label className="toolbar-button" title={canDesign ? undefined : '需要 designer 或 admin 角色'}>导入模板<input type="file" accept=".imui.json,application/json" disabled={!canDesign || busy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void importTemplate(file).catch((error: unknown) => setStatus(error instanceof Error ? error.message : '导入失败')) }} /></label>
-            </>
-          ) : null}
-          <button className="mode-switch" onClick={() => dispatch({ type: 'mode' })}>{state.mode === 'design' ? '进入产线模式' : '返回设计模式'}</button>
-          {state.mode === 'design' ? <details className="role-switch"><summary>登录 / 切换角色</summary><input aria-label="用户名" value={loginForm.username} onChange={(event) => setLoginForm((value) => ({ ...value, username: event.target.value }))} /><input aria-label="密码" type="password" value={loginForm.password} onChange={(event) => setLoginForm((value) => ({ ...value, password: event.target.value }))} /><select aria-label="登录角色" value={loginForm.role} onChange={(event) => setLoginForm((value) => ({ ...value, role: event.target.value as SessionInfo['role'] }))}><option value="operator">operator</option><option value="designer">designer</option><option value="admin">admin</option></select><button onClick={() => void login()}>登录</button></details> : null}
-        </div>
-      </header>
+      <OperatorWorkspaceHeader
+        session={session}
+        mode={state.mode}
+        status={status}
+        flowCount={manifest?.flows.length ?? 0}
+        hasScheme={Boolean(schemeId && manifest)}
+        busy={busy}
+        sampleVariant={sampleVariant}
+        retryId={retryId}
+        runtimeStatus={runtimeSettingsSummary}
+        canUndo={state.undo.length > 0}
+        canRedo={state.redo.length > 0}
+        leftOpen={leftOpen}
+        rightOpen={rightOpen}
+        onSampleChange={setSampleVariant}
+        onRetryIdChange={setRetryId}
+        onToggleLeft={() => setLeftOpen((value) => !value)}
+        onToggleRight={() => setRightOpen((value) => !value)}
+        onImportScheme={(file) => { void importScheme(file).catch((error: unknown) => setStatus(error instanceof Error ? error.message : '方案导入失败')) }}
+        onOpenDefault={() => { void openDefault() }}
+        onUndo={() => dispatch({ type: 'undo' })}
+        onRedo={() => dispatch({ type: 'redo' })}
+        onSave={() => { void saveDocument() }}
+        onVersions={() => { void showVersions() }}
+        onImportTemplate={(file) => { void importTemplate(file).catch((error: unknown) => setStatus(error instanceof Error ? error.message : '模板导入失败')) }}
+        onExportTemplate={() => { void exportTemplate() }}
+        onExportScheme={() => { void exportScheme() }}
+        onClearStatistics={() => { void clearStatistics() }}
+        onRetryCommunication={() => { void retryCommunication() }}
+        onLoadRuntimeSettings={() => { void loadRuntimeSettings() }}
+        onExecuteAll={() => { void executeAllFlows() }}
+        onToggleMode={() => dispatch({ type: 'mode' })}
+        onLogout={() => { void logout() }}
+      />
       <div className="shell">
+        <nav className="icon-rail operator-icon-rail" aria-label="操作员导航">
+          <div className="rail-logo">UI</div>
+          <button className={state.mode === 'design' ? 'rail-icon active' : 'rail-icon'} onClick={() => { if (state.mode !== 'design') dispatch({ type: 'mode' }) }} aria-label="方案编排" title="方案编排">◇<span>编排</span></button>
+          <button className={state.mode === 'production' ? 'rail-icon active' : 'rail-icon'} onClick={() => { if (state.mode !== 'production') dispatch({ type: 'mode' }) }} aria-label="产线监控" title="产线监控">▶<span>产线</span></button>
+          <div className="rail-spacer" />
+          <button className="rail-icon" onClick={() => void logout()} aria-label="退出登录" title="退出登录">↪<span>退出</span></button>
+        </nav>
         {state.mode === 'design' && leftOpen ? (
           <aside className="left-rail">
             <div className="rail-heading"><span>方案浏览器</span><span className="live-dot" /></div>
-            {manifest ? (
+            <div className="left-tabs" role="tablist" aria-label="方案浏览器内容">
+              <button type="button" role="tab" aria-selected={leftTab === 'structure'} className={leftTab === 'structure' ? 'active' : ''} onClick={() => setLeftTab('structure')}>结构</button>
+              <button type="button" role="tab" aria-selected={leftTab === 'components'} className={leftTab === 'components' ? 'active' : ''} onClick={() => setLeftTab('components')}>视觉组件</button>
+            </div>
+            {leftTab === 'structure' ? manifest ? (
               <>
                 <div className="project-chip"><span className="project-icon">◈</span><div><strong>已导入视觉方案</strong><small>{schemeId.slice(0, 18)}…</small></div></div>
                 {savedDocuments.length > 0 ? (
@@ -757,13 +878,14 @@ export default function App() {
                   </div>
                 ) : null}
                 <div className="tree-section"><h3>工作流程</h3>{manifest.flows.map((flow) => <button key={flow.uuid} className="flow-row" onClick={() => setStatus(`${flow.name} · ${flow.uuid}`)}><span>⌘</span><span>{flow.name}</span><small>{flow.role === 'station' ? '工位' : '汇总'}</small></button>)}</div>
-                <div className="tree-section"><h3>节点与参数</h3>{manifest.nodes.slice(0, 12).map((node) => <details key={node.uuid}><summary>{node.name}<small>{node.parameters.filter((p) => p.writable).length} 可写</small></summary><div className="node-meta">{node.parameters.filter((p) => p.writable).slice(0, 3).map((p) => <span key={p.key}>{p.key}</span>)}</div></details>)}</div>
-                <div className="tree-section"><h3>触发器</h3>{manifest.triggers.slice(0, 6).map((trigger) => <div className="trigger-row" key={trigger.uuid}><span className="trigger-icon">↗</span><span>{trigger.name}<small>{trigger.uuid.slice(0, 8)}</small></span></div>)}</div>
+                <div className="tree-section"><h3>节点与参数</h3>{manifest.nodes.map((node) => <details key={node.uuid}><summary>{node.name}<small>{node.parameters.filter((p) => p.writable).length} 可写</small></summary><div className="node-meta">{node.parameters.filter((p) => p.writable).map((p) => <span key={p.key}>{p.key}</span>)}</div></details>)}</div>
+                <div className="tree-section"><h3>触发器</h3>{manifest.triggers.map((trigger) => <div className="trigger-row" key={trigger.uuid}><span className="trigger-icon">↗</span><span>{trigger.name}<small>{trigger.uuid.slice(0, 8)}</small></span></div>)}</div>
               </>
             ) : (
               <div className="empty-rail"><span>⌁</span><strong>等待方案导入</strong><p>导入 .improject 后可浏览 Flow、Node、端口与触发器。</p></div>
+            ) : (
+              <div className="component-library" role="tabpanel" aria-label="视觉组件库"><h3>添加组件 · 9 类</h3>{(Object.keys(componentSchemas) as VisionComponentName[]).map((name) => <button key={name} onClick={() => dispatch({ type: 'add', name })}><span>＋</span>{labelFor(name)}</button>)}</div>
             )}
-            <div className="component-library"><h3>添加组件</h3>{(Object.keys(componentSchemas) as VisionComponentName[]).filter((name) => name !== 'GridLayout').map((name) => <button key={name} onClick={() => dispatch({ type: 'add', name })}><span>＋</span>{labelFor(name)}</button>)}</div>
           </aside>
         ) : null}
         <section className="canvas-area">
@@ -771,7 +893,7 @@ export default function App() {
             <div><span className="canvas-kicker">{state.mode === 'design' ? 'DESIGN SURFACE' : 'PRODUCTION HMI'}</span><h1>{state.mode === 'design' ? '视觉监控工作台' : '产线实时监控'}</h1></div>
             <div className="canvas-meta"><span className={manifest ? 'connected' : ''}><i />{manifest ? '引擎已连接' : '演示数据'}</span><span><i className="synthetic-dot" />合成来源常驻标记</span><span>文档 v{state.doc.documentRevision || '未保存'}</span>{state.dirty ? <b className="dirty">未保存修改</b> : <b className="saved">已保存</b>}</div>
           </div>
-          {state.mode === 'design' && session && !canDesign ? <div className="edit-error" role="status">当前角色 {session.role} 仅可查看与产线触发，请登录 designer 或 admin 后执行方案导入、文档保存、对话生成与参数调整。</div> : null}
+          {state.mode === 'design' && session && !canDesign ? <div className="edit-error" role="status">当前角色 {session.role} 仅可查看与产线触发，请登录 operator 后执行方案导入、文档保存、对话生成与参数调整。</div> : null}
           {state.mode === 'design' && previewFrame ? <section className="preview-result" aria-label="试算预览"><div><strong>独立试算预览</strong><code>{previewFrame.runId.slice(0, 12)}</code>{previewFrame.okNg !== undefined ? <span>{previewFrame.okNg ? 'OK' : 'NG'}</span> : null}{previewFrame.regionCount !== undefined ? <span>区域 {previewFrame.regionCount}</span> : null}<button type="button" onClick={() => setPreviewFrame(undefined)}>关闭</button></div>{previewFrame.frameId ? <img src={`/api/v1/frames/${encodeURIComponent(previewFrame.frameId)}`} alt="隔离预览帧" /> : <small>预览执行中，生产画面与统计保持不变</small>}</section> : null}
           {processorError ? <div className="render-error" role="alert">A2UI：{processorError}</div> : null}
           <div className={`render-canvas ${state.mode === 'production' ? 'pure' : ''}`}>
@@ -794,7 +916,7 @@ export default function App() {
         </section>
         {state.mode === 'design' && rightOpen ? (
           <aside className="right-rail">
-            <div className="right-tabs"><button className={activeTab === 'properties' ? 'active' : ''} onClick={() => setActiveTab('properties')}>属性面板</button><button className={activeTab === 'assistant' ? 'active' : ''} onClick={() => setActiveTab('assistant')}>UIAgent 对话</button></div>
+            <div className="right-tabs" role="tablist" aria-label="操作员工具"><button role="tab" aria-selected={activeTab === 'assistant'} className={activeTab === 'assistant' ? 'active' : ''} onClick={() => setActiveTab('assistant')}>UIAgent</button><button role="tab" aria-selected={activeTab === 'properties'} className={activeTab === 'properties' ? 'active' : ''} onClick={() => setActiveTab('properties')}>属性</button><button role="tab" aria-selected={activeTab === 'tuning'} className={activeTab === 'tuning' ? 'active' : ''} onClick={() => setActiveTab('tuning')}>在线调参</button></div>
             {activeTab === 'properties' ? (
               <div className="property-panel">
                 {selected && componentName ? (
@@ -802,13 +924,8 @@ export default function App() {
                     <div className="selected-head"><span className="selected-icon">◇</span><div><small>选中组件</small><strong>{labelFor(componentName)}</strong></div><code>{selected.id.slice(0, 11)}</code></div>
                     <div className="property-group">
                       <h3>组件属性</h3>
-                      <label>组件标题<input value={String(selected.label ?? selected.title ?? selected.alt ?? '')} onChange={(event) => applyProperty(selected.label !== undefined ? 'label' : selected.title !== undefined ? 'title' : 'alt', event.target.value)} /></label>
-                      {componentName === 'OkNgLamp' ? (
-                        <>
-                          <label>OK 状态颜色<input type="color" value={String(selected.okColor ?? '#22c55e')} onChange={(event) => applyProperty('okColor', event.target.value)} /></label>
-                          <label>NG 状态颜色<input type="color" value={String(selected.ngColor ?? '#ef4444')} onChange={(event) => applyProperty('ngColor', event.target.value)} /></label>
-                        </>
-                      ) : null}
+                      {(['label', 'title', 'alt'] as const).some((key) => Object.hasOwn(selected, key)) ? <label>组件标题<input value={String(selected.label ?? selected.title ?? selected.alt ?? '')} onChange={(event) => applyProperty(selected.label !== undefined ? 'label' : selected.title !== undefined ? 'title' : 'alt', event.target.value)} /></label> : null}
+                      {Object.entries(componentProperties).filter(([key, value]) => /color/i.test(key) && typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)).map(([key, value]) => <label key={key}>{key}<input type="color" aria-label={`颜色 ${key}`} value={String(value)} onChange={(event) => applyProperty(key, event.target.value)} /></label>)}
                       {selectedItem ? (
                         <div className="property-grid">
                           <label>列位置<input type="number" min="0" max={gridColumns - 1} value={selectedItem.x} onChange={(event) => dispatch({ type: 'move', id: selected.id, dx: Number(event.target.value) - selectedItem.x, dy: 0 })} /></label>
@@ -826,17 +943,19 @@ export default function App() {
                   <div className="no-selection"><span>◉</span><strong>选择一个画布组件</strong><p>标题、绑定、状态颜色与网格布局都能在这里调整。</p></div>
                 )}
               </div>
-            ) : (
+            ) : activeTab === 'assistant' ? (
               <div className="agent-panel">
                 <div className="agent-placeholder"><div className="agent-orb">✳</div><h3>UIAgent 多轮对话</h3><p>描述页面需求，生成完整页面或对当前文档做受限增量修改。</p></div>
                 <div className="agent-mode-row"><label><input type="radio" name="agent-mode" checked={agentMode === 'generate'} onChange={() => setAgentMode('generate')} />生成页面</label><label><input type="radio" name="agent-mode" checked={agentMode === 'patch'} onChange={() => setAgentMode('patch')} />增量微调</label></div>
+                <div className="agent-chips" aria-label="快捷需求"><button type="button" onClick={() => setAgentMessage('添加总检测数、合格数、不合格数和合格率 KPI')}>KPI 总览</button><button type="button" onClick={() => setAgentMessage('增加每个工位的实时图像和 OK/NG 状态区域')}>工位视觉</button><button type="button" onClick={() => { setAgentMode('patch'); setAgentMessage('优化当前页面的列宽和信息层级') }}>优化布局</button></div>
                 <div className="agent-history" aria-live="polite">{agentHistory.map((item, index) => <div className={`agent-message ${item.role}`} key={`${item.role}-${index}`}><b>{item.role === 'user' ? '你' : 'UIAgent'}</b><span>{item.content}</span></div>)}</div>
                 <textarea aria-label="UIAgent 自然语言需求" value={agentMessage} onChange={(event) => setAgentMessage(event.target.value)} placeholder="例如：把三个工位图像放到顶部，并增加合格率指标" rows={4} />
-                <button type="button" className="primary wide" disabled={!schemeId || busy || !agentMessage.trim() || !canDesign} title={canDesign ? undefined : '需要 designer 或 admin 角色'} onClick={() => void sendAgentMessage()}>发送并生成</button>
-                {agentMeta.generationId ? <div className="agent-meta"><span>generationId <code>{agentMeta.generationId.slice(0, 12)}</code></span><span>修复轮次 {agentMeta.repairRounds ?? 0}</span><span>{agentMeta.generator === 'rules' ? '本机规则回退' : '内网模型'}</span><span>{agentMeta.validation}</span></div> : null}
-                {session?.role === 'admin' ? <section className="gateway-panel"><h3>内网网关配置</h3><label>Base URL<input value={gatewayForm.baseUrl} onChange={(event) => setGatewayForm((value) => ({ ...value, baseUrl: event.target.value }))} placeholder="https://llm.intranet.example" /></label><label>模型<input value={gatewayForm.model} onChange={(event) => setGatewayForm((value) => ({ ...value, model: event.target.value }))} /></label><label>API Key<input type="password" value={gatewayForm.apiKey} onChange={(event) => setGatewayForm((value) => ({ ...value, apiKey: event.target.value }))} autoComplete="off" /></label><label>允许主机 / CIDR<input value={gatewayForm.allowedHosts} onChange={(event) => setGatewayForm((value) => ({ ...value, allowedHosts: event.target.value }))} /></label><div className="gateway-actions"><button type="button" disabled={busy} onClick={() => void testGateway()}>测试连通性</button><button type="button" disabled={busy} onClick={() => void saveGateway()}>保存热配置</button><button type="button" disabled={busy} onClick={() => void clearGateway()}>清除配置</button></div><small>{gatewayStatus.configured ? `已配置 · ${gatewayStatus.source ?? 'memory'} · ${gatewayStatus.baseUrlDisplay ?? ''} · ${gatewayStatus.model ?? ''}` : '未配置，使用规则生成器'}</small></section> : null}
-                <small>API Key 仅在当前进程内存中使用，保存后输入框会清空。</small>
+                <button type="button" className="primary wide" disabled={!schemeId || busy || !agentMessage.trim() || !canDesign} title={canDesign ? undefined : '需要 operator 角色'} onClick={() => void sendAgentMessage()}>发送并生成</button>
+                {agentMeta.generationId ? <div className="agent-meta"><span>generationId <code>{agentMeta.generationId.slice(0, 12)}</code></span><span>修复轮次 {agentMeta.repairRounds ?? 0}</span><span>{agentMeta.generator === 'rules' ? '本机规则回退' : '内网模型'}</span><span>{agentMeta.validation}</span>{agentMeta.promptBytes !== undefined ? <span>提示词 {Math.ceil(agentMeta.promptBytes / 1024)} KiB</span> : null}{agentMeta.promptTokens !== undefined ? <span>输入 {agentMeta.promptTokens} tokens</span> : null}{agentMeta.modelRequests !== undefined ? <span>请求 {agentMeta.modelRequests} 轮</span> : null}</div> : null}
+
               </div>
+            ) : (
+              <OnlineTuningPanel nodes={manifest?.nodes ?? []} drafts={tuningDrafts} busy={busy} status={tuningStatus} onDraft={setTuningDraft} onApply={(node, parameter) => void applyTuningParameter(node, parameter)} onPreview={(node) => void previewTuningNode(node)} />
             )}
             <div className="right-footer"><span>Catalog</span><code>{VISION_CATALOG_ID.split('/').at(-2)}/v1</code><span>A2UI</span><code>1.0</code></div>
           </aside>
@@ -854,7 +973,7 @@ export default function App() {
                   {version.summary ? ` · ${version.summary}` : ''}
                   {version.operator ? ` (${version.operator})` : ''}
                 </span>
-                {version.revision === state.doc.documentRevision ? <b>当前版本</b> : <button type="button" disabled={busy || !canDesign} title={canDesign ? undefined : '需要 designer 或 admin 角色'} onClick={() => void rollback(version.revision)}>回滚到此版本</button>}
+                {version.revision === state.doc.documentRevision ? <b>当前版本</b> : <button type="button" disabled={busy || !canDesign} title={canDesign ? undefined : '需要 operator 角色'} onClick={() => void rollback(version.revision)}>回滚到此版本</button>}
               </div>
             ))}
           </section>

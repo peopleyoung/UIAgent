@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import hashlib
+import asyncio
 import ipaddress
 import json
 import socket
@@ -15,11 +15,13 @@ import cv2
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from uiagent import app as app_module
 from uiagent.a2ui.generator import generate
 from uiagent.a2ui.validator import DocumentInvalid
 from uiagent.agent.chat import _context, _validate
 from uiagent.agent.gateway import GatewayError, parse_settings
-from uiagent.app import SESSION_COOKIE, app, sessions
+from uiagent.app import SESSION_COOKIE, LoginRateLimiter, app, sessions
+from uiagent.session import AccountStore
 
 SAMPLE = Path(__file__).parents[2] / "examples/02_定子_全局触发_TCP_算法示例版.improject"
 
@@ -55,15 +57,96 @@ def test_gateway_rejects_userinfo_and_ssrf_targets() -> None:
     assert allowed.allow_loopback
 
 
-def test_login_cannot_elevate_beyond_configured_role_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("UIAGENT_DEV_USERNAME", "test-user")
-    monkeypatch.setenv("UIAGENT_DEV_PASSWORD_SHA256", hashlib.sha256(b"test-password").hexdigest())
-    monkeypatch.delenv("UIAGENT_DEV_ALLOWED_ROLES", raising=False)
-    manager = type(sessions)()
-    assert manager.authenticate_login("test-user", "test-password", "admin") is None
-    monkeypatch.setenv("UIAGENT_DEV_ALLOWED_ROLES", "operator,admin")
+@pytest.mark.asyncio
+async def test_gateway_timeout_is_an_overall_deadline_including_destination_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uiagent.agent import gateway
+
+    async def slow_destination(settings: Any) -> str:
+        del settings
+        await asyncio.sleep(0.2)
+        return _PUBLIC_V4
+
+    monkeypatch.setattr(gateway, "validate_destination", slow_destination)
+    candidate = parse_settings(
+        "https://llm.example/v1",
+        "mock-model",
+        "sk-test-timeout",
+        [_PUBLIC_V4],
+        timeout_seconds=0.1,
+    )
+    started = time.monotonic()
+    with pytest.raises(GatewayError, match="GATEWAY_TIMEOUT"):
+        await gateway.request_json(candidate, "/models")
+    assert time.monotonic() - started < 0.5
+
+
+def test_login_uses_persistent_role_and_ignores_client_role(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    manager = type(sessions)(account_store=AccountStore(tmp_path / "login-role.sqlite3"))
+    manager.accounts.create("test-user", "Test User", "operator", "test-password")
+    first = manager.authenticate_login("test-user", "test-password", "admin")
+    assert first is not None and first.role == "operator"
+    monkeypatch.setenv("UIAGENT_DEV_ALLOWED_ROLES", "admin")
     elevated = manager.authenticate_login("test-user", "test-password", "admin")
-    assert elevated is not None and elevated.role == "admin"
+    assert elevated is not None and elevated.role == "operator"
+
+
+def test_login_rate_limit_uses_real_ip_from_trusted_nginx_proxy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("UIAGENT_START_TCP", "0")
+    monkeypatch.setenv("UIAGENT_TRUSTED_PROXY_CIDRS", "172.30.0.2/32")
+    monkeypatch.setattr(app_module, "login_rate_limiter", LoginRateLimiter(username_limit=10, ip_limit=2))
+    sessions.accounts.create("line-user", "Line User", "operator", "correct-password")
+
+    with TestClient(app, client=("172.30.0.2", 50000)) as client:
+        for index in range(2):
+            failed = client.post(
+                "/api/v1/session/login",
+                headers={"X-Real-IP": "192.0.2.10", "X-Forwarded-For": "203.0.113.77, 192.0.2.10"},
+                json={"username": f"spray-{index}", "password": "wrong-password"},
+            )
+            assert failed.status_code == 401
+
+        blocked_source = client.post(
+            "/api/v1/session/login",
+            headers={"X-Real-IP": "192.0.2.10", "X-Forwarded-For": "203.0.113.77, 192.0.2.10"},
+            json={"username": "spray-blocked", "password": "wrong-password"},
+        )
+        assert blocked_source.status_code == 429
+        assert blocked_source.json()["error"]["code"] == "LOGIN_RATE_LIMITED"
+
+        other_source = client.post(
+            "/api/v1/session/login",
+            headers={"X-Real-IP": "192.0.2.11", "X-Forwarded-For": "203.0.113.77, 192.0.2.11"},
+            json={"username": "line-user", "password": "correct-password"},
+        )
+        assert other_source.status_code == 200
+        another_success = client.post(
+            "/api/v1/session/login",
+            headers={"X-Real-IP": "192.0.2.11", "X-Forwarded-For": "203.0.113.77, 192.0.2.11"},
+            json={"username": "line-user", "password": "correct-password"},
+        )
+        assert another_success.status_code == 200
+        third_success = client.post(
+            "/api/v1/session/login",
+            headers={"X-Real-IP": "192.0.2.11", "X-Forwarded-For": "203.0.113.77, 192.0.2.11"},
+            json={"username": "line-user", "password": "correct-password"},
+        )
+        assert third_success.status_code == 200
+
+    monkeypatch.setattr(app_module, "login_rate_limiter", LoginRateLimiter(username_limit=10, ip_limit=1))
+    with TestClient(app, client=("198.51.100.8", 50001)) as direct_client:
+        direct_failure = direct_client.post(
+            "/api/v1/session/login",
+            headers={"X-Real-IP": "192.0.2.21", "X-Forwarded-For": "192.0.2.21"},
+            json={"username": "direct-spray-a", "password": "wrong-password"},
+        )
+        assert direct_failure.status_code == 401
+        spoofed_change = direct_client.post(
+            "/api/v1/session/login",
+            headers={"X-Real-IP": "192.0.2.22", "X-Forwarded-For": "192.0.2.22"},
+            json={"username": "direct-spray-b", "password": "wrong-password"},
+        )
+        assert spoofed_change.status_code == 429
 
 
 def test_agent_context_redacts_paths_and_rejects_privileged_actions() -> None:
@@ -84,7 +167,7 @@ def test_agent_context_redacts_paths_and_rejects_privileged_actions() -> None:
         _validate({"bindingSpec": {"actions": [{"actionName": "stats.clear"}]}}, {})
     assert forbidden.value.code == "AGENT_ACTION_FORBIDDEN"
     with pytest.raises(DocumentInvalid) as escalated:
-        _validate({"bindingSpec": {"actions": [{"actionName": "trigger.run", "scope": {"role": "designer"}}]}}, {})
+        _validate({"bindingSpec": {"actions": [{"actionName": "trigger.run", "scope": {"role": "admin"}}]}}, {})
     assert escalated.value.code == "AGENT_ROLE_ESCALATION"
 
 
@@ -147,12 +230,10 @@ def test_session_cookie_bearer_roles_and_frame_authentication(monkeypatch: pytes
         anonymous = client.get("/api/v1/frames/not-found")
         assert anonymous.status_code == 401
         session = client.get("/api/v1/session")
-        assert session.status_code == 200
-        assert session.json()["role"] == "operator"
-        assert SESSION_COOKIE in client.cookies
-        assert client.cookies.get(SESSION_COOKIE) != session.json()["sessionId"]
-        set_cookie = session.headers.get("set-cookie", "").lower()
-        assert "httponly" in set_cookie and "samesite=strict" in set_cookie
+        assert session.status_code == 401
+        local_session = sessions.create("operator")
+        client.cookies.set(SESSION_COOKIE, local_session.cookie_token)
+        assert client.get("/api/v1/session").json()["role"] == "operator"
         assert client.get("/api/v1/frames/not-found").status_code == 404
         assert client.post("/api/v1/session/logout").status_code == 403
         roles_resp = client.get("/api/v1/roles")
@@ -174,7 +255,7 @@ def test_offline_agent_fallback_returns_rules_and_parameter_revision(monkeypatch
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     with TestClient(app) as client:
-        _, headers = _use_role(client, "admin")
+        _, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201, imported.text
         scheme_id = imported.json()["schemeId"]
@@ -235,7 +316,7 @@ def test_online_parameters_four_operators_export_and_reset(monkeypatch: pytest.M
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     with TestClient(app) as client:
-        _, headers = _use_role(client, "designer")
+        _, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
@@ -256,16 +337,8 @@ def test_online_parameters_four_operators_export_and_reset(monkeypatch: pytest.M
             originals[(node["uuid"], key)] = param["current"]
             changes.append({"flowId": node["flowId"], "nodeId": node["uuid"], "key": key, "value": new_val})
 
-        # Operator role must be denied 403.
-        _, op_headers = _use_role(client, "operator")
-        assert client.patch(
-            f"/api/v1/schemes/{scheme_id}/parameters",
-            headers=op_headers,
-            json={"expectedSchemeRevision": 1, "expectedParameterRevision": 1, "changes": changes[:1]},
-        ).status_code == 403
-
-        # Designer role: out-of-range rejected 422, valid 4-operator batch accepted 200.
-        _, headers = _use_role(client, "designer")
+        # Operator role: out-of-range rejected 422, valid 4-operator batch accepted 200.
+        _, headers = _use_role(client, "operator")
         bad_range = {**changes[0], "value": 999999}
         assert client.patch(
             f"/api/v1/schemes/{scheme_id}/parameters",
@@ -319,7 +392,7 @@ def test_preview_is_read_only_and_frame_access_is_session_scoped(monkeypatch: py
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     with TestClient(app) as client:
-        owner, headers = _use_role(client, "designer")
+        owner, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
@@ -397,10 +470,13 @@ def test_loopback_mock_gateway_chat_repair_timeout_and_zero_key_leak(
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            if isinstance(body, str):
-                self.wfile.write(body.encode())
-            else:
-                self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(body, ensure_ascii=False)}}]}).encode())
+            try:
+                if isinstance(body, str):
+                    self.wfile.write(body.encode())
+                else:
+                    self.wfile.write(json.dumps({"choices": [{"message": {"content": json.dumps(body, ensure_ascii=False)}}]}).encode())
+            except OSError:
+                return
 
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -412,27 +488,29 @@ def test_loopback_mock_gateway_chat_repair_timeout_and_zero_key_leak(
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("UIAGENT_LLM_ALLOW_LOOPBACK", "true")
-    monkeypatch.setenv("UIAGENT_LLM_TIMEOUT_SECONDS", "1.0")
+    monkeypatch.setenv("UIAGENT_LLM_TIMEOUT_SECONDS", "5.0")
+    monkeypatch.setenv("UIAGENT_AGENT_CHAT_TOTAL_TIMEOUT_SECONDS", "1.0")
     try:
         with TestClient(app) as client:
-            _, headers = _use_role(client, "admin")
+            operator_session, headers = _use_role(client, "operator")
             imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
             assert imported.status_code == 201
             scheme_id = imported.json()["schemeId"]
             manifest = imported.json()["manifest"]
+            admin_session, admin_headers = _use_role(client, "admin")
 
             base_url = f"http://{host}:{server.server_port}"
             # Disallowed host on gateway/test returns 403.
             denied_test = client.post(
                 "/api/v1/agent/gateway/test",
-                headers=headers,
+                headers=admin_headers,
                 json={"baseUrl": f"https://{_PUBLIC_V4}", "model": "mock-model", "apiKey": secret, "allowedHosts": []},
             )
             assert denied_test.status_code == 403 and secret not in denied_test.text
 
             tested = client.post(
                 "/api/v1/agent/gateway/test",
-                headers=headers,
+                headers=admin_headers,
                 json={"baseUrl": base_url, "model": "mock-model", "apiKey": secret, "allowedHosts": [f"{host}/32"]},
             )
             assert tested.status_code == 200 and tested.json()["reachable"] is True
@@ -447,12 +525,13 @@ def test_loopback_mock_gateway_chat_repair_timeout_and_zero_key_leak(
 
             saved = client.put(
                 "/api/v1/agent/gateway",
-                headers=headers,
+                headers=admin_headers,
                 json={"baseUrl": base_url, "model": "mock-model", "apiKey": secret, "allowedHosts": [f"{host}/32"]},
             )
             assert saved.status_code == 200 and secret not in saved.text
-            status = client.get("/api/v1/agent/gateway/status", headers=headers)
+            status = client.get("/api/v1/agent/gateway/status", headers=admin_headers)
             assert status.status_code == 200 and secret not in status.text
+            client.cookies.set(SESSION_COOKIE, operator_session.cookie_token)
 
             # 1) Mock LLM generate succeeds (repairRounds=0).
             valid_doc = generate(manifest)
@@ -470,18 +549,16 @@ def test_loopback_mock_gateway_chat_repair_timeout_and_zero_key_leak(
             doc_v1 = client.get(f"/api/v1/documents/{doc_id}").json()
             first_non_root = next(c for c in doc_v1["a2uiDocument"]["createSurface"]["components"] if c["id"] != "root" and "title" in c)
 
-            # 2) Mock LLM patch with 1-round auto-repair (round 0 invalid JSON, round 1 valid replaceProps).
-            chat_responses.append((200, '{"choices":[{"message":{"content":"not-json"}}]}', 0.0))
-            chat_responses.append((
-                200,
-                {
-                    "documentPatch": [
-                        {"op": "replaceProps", "targetComponentId": first_non_root["id"], "expectedDocumentRevision": 1, "props": {"title": "改版标题 v2"}},
-                    ],
-                    "explanation": "已更新标题",
-                },
-                0.0,
-            ))
+            # 2) Protocol-wrapped output is repaired, then fenced JSON is accepted.
+            chat_responses.append((200, {"type": "patch", "status": "ok", "a2ui": {"updateComponents": []}}, 0.0))
+            repaired_json = json.dumps({
+                "documentPatch": [
+                    {"op": "replaceProps", "targetComponentId": first_non_root["id"], "expectedDocumentRevision": 1, "props": {"title": "改版标题 v2"}},
+                ],
+                "explanation": "已更新标题",
+            }, ensure_ascii=False)
+            fenced = f"```json\n{repaired_json}\n```"
+            chat_responses.append((200, json.dumps({"choices": [{"message": {"content": fenced}}]}, ensure_ascii=False), 0.0))
             patch1 = client.post(
                 "/api/v1/agent/chat",
                 headers=headers,
@@ -535,14 +612,31 @@ def test_loopback_mock_gateway_chat_repair_timeout_and_zero_key_leak(
             )
             assert timed_out.status_code == 504
             assert secret not in timed_out.text
+            assert "code=GATEWAY_TIMEOUT" in caplog.text and "elapsed_ms=" in caplog.text
             assert client.get(f"/api/v1/documents/{doc_id}").json()["documentRevision"] == 3
+
+            # 6) Upstream failures retain a safe status/detail summary without logging the API key.
+            chat_responses.append((401, f'{{"message":"Bearer {secret}"}}', 0.0))
+            with pytest.raises(GatewayError) as auth_error:
+                client.portal.call(request_json, candidate, "/chat/completions", {"model": "mock-model"})
+            assert auth_error.value.status_code == 401
+            assert "status=401" in caplog.text and secret not in caplog.text
+
+            chat_responses.append((500, f'{{"message":"upstream failed key={secret} backend unavailable"}}', 0.0))
+            with pytest.raises(GatewayError) as upstream_error:
+                client.portal.call(request_json, candidate, "/chat/completions", {"model": "mock-model"})
+            assert upstream_error.value.status_code == 500
+            assert upstream_error.value.detail is not None and secret not in upstream_error.value.detail
+            assert "status=500" in caplog.text and "upstream failed" in caplog.text
+            assert secret not in caplog.text
 
             # Zero API key leak check across SQLite DB and logs.
             database = tmp_path / "documents.sqlite3"
             assert not database.exists() or secret.encode() not in database.read_bytes()
             assert secret not in caplog.text
 
-            deleted = client.delete("/api/v1/agent/gateway", headers=headers)
+            client.cookies.set(SESSION_COOKIE, admin_session.cookie_token)
+            deleted = client.delete("/api/v1/agent/gateway", headers=admin_headers)
             assert deleted.status_code == 204
     finally:
         server.shutdown()
@@ -555,8 +649,8 @@ def test_m3_settings_tcp_override_assets_and_stats_clear_contracts(monkeypatch: 
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("UIAGENT_ALLOWED_IMAGE_ROOTS", str(tmp_path))
     with TestClient(app) as client:
-        _, designer_headers = _use_role(client, "designer")
-        imported = client.post("/api/v1/schemes/import", headers=designer_headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
+        _, operator_headers = _use_role(client, "operator")
+        imported = client.post("/api/v1/schemes/import", headers=operator_headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
         flow_id = imported.json()["manifest"]["flows"][0]["uuid"]
@@ -566,43 +660,45 @@ def test_m3_settings_tcp_override_assets_and_stats_clear_contracts(monkeypatch: 
         assert get_settings.status_code == 200 and get_settings.json()["schemeRevision"] == 1
         put_settings = client.put(
             f"/api/v1/schemes/{scheme_id}/settings",
-            headers=designer_headers,
+            headers=operator_headers,
             json={"expectedSchemeRevision": 1, "runtime": {"mode": "sim"}, "broadcastPolicy": {"allowBroadcast": False}, "pathMapper": {}},
         )
         assert put_settings.status_code == 200 and put_settings.json()["schemeRevision"] == 2
         assert client.put(
             f"/api/v1/schemes/{scheme_id}/settings",
-            headers=designer_headers,
+            headers=operator_headers,
             json={"expectedSchemeRevision": 1, "runtime": {}},
         ).status_code == 409
 
-        # TCP override: designer denied non-loopback (403), admin allowed (200), DELETE 204.
-        assert client.put(
+        # Runtime settings belong to operators. Non-loopback bindings are
+        # rejected because this role boundary has no administrator approval path.
+        denied_tcp = client.put(
             f"/api/v1/schemes/{scheme_id}/tcp/override",
-            headers=designer_headers,
-            json={"host": str(ipaddress.IPv4Address(0x00000000)), "port": 15099, "expectedSchemeRevision": 2},
-        ).status_code == 403
-        _, admin_headers = _use_role(client, "admin")
+            headers=operator_headers,
+            json={"host": "0.0.0.0", "port": 15099, "expectedSchemeRevision": 2},
+        )
+        assert denied_tcp.status_code == 403
+        assert denied_tcp.json()["error"]["code"] == "TCP_BINDING_DENIED"
         override = client.put(
             f"/api/v1/schemes/{scheme_id}/tcp/override",
-            headers=admin_headers,
-            json={"host": str(ipaddress.IPv4Address(0x00000000)), "port": 15099, "expectedSchemeRevision": 2},
+            headers=operator_headers,
+            json={"host": "127.0.0.1", "port": 15099, "expectedSchemeRevision": 2},
         )
         assert override.status_code == 200 and override.json()["schemeRevision"] == 3
-        assert client.delete(f"/api/v1/schemes/{scheme_id}/tcp/override", headers={**admin_headers, "If-Match": "1"}).status_code == 409
-        assert client.delete(f"/api/v1/schemes/{scheme_id}/tcp/override", headers={**admin_headers, "If-Match": "3"}).status_code == 204
+        assert client.delete(f"/api/v1/schemes/{scheme_id}/tcp/override", headers={**operator_headers, "If-Match": "1"}).status_code == 409
+        assert client.delete(f"/api/v1/schemes/{scheme_id}/tcp/override", headers={**operator_headers, "If-Match": "3"}).status_code == 204
 
         # PathMapper PUT + DELETE by mappingId.
-        pm_put = client.put(f"/api/v1/schemes/{scheme_id}/path-mapper", headers=admin_headers, json={"roots": [str(tmp_path)]})
+        pm_put = client.put(f"/api/v1/schemes/{scheme_id}/path-mapper", headers=operator_headers, json={"roots": [str(tmp_path)]})
         assert pm_put.status_code == 200
         pm_rev = pm_put.json()["schemeRevision"]
-        assert client.delete(f"/api/v1/schemes/{scheme_id}/path-mapper/0", headers={**admin_headers, "If-Match": str(pm_rev)}).status_code == 204
+        assert client.delete(f"/api/v1/schemes/{scheme_id}/path-mapper/0", headers={**operator_headers, "If-Match": str(pm_rev)}).status_code == 204
 
         # Asset sets + assets upload (duplicate assetSetId rejected 422, referenced delete 409).
         current_rev = client.get(f"/api/v1/schemes/{scheme_id}/settings").json()["schemeRevision"]
         created_set = client.post(
             f"/api/v1/schemes/{scheme_id}/assets/sets",
-            headers=admin_headers,
+            headers=operator_headers,
             json={"name": "金样集 A", "expectedSchemeRevision": current_rev},
         )
         assert created_set.status_code == 201
@@ -610,13 +706,13 @@ def test_m3_settings_tcp_override_assets_and_stats_clear_contracts(monkeypatch: 
         current_rev = created_set.json()["schemeRevision"]
         updated_set = client.put(
             f"/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}",
-            headers=admin_headers,
+            headers=operator_headers,
             json={"name": "金样集 B", "expectedSchemeRevision": current_rev},
         )
         assert updated_set.status_code == 200
         assert client.put(
             f"/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}/assignment",
-            headers=admin_headers,
+            headers=operator_headers,
             json={"flowId": flow_id, "loop": True},
         ).status_code == 200
 
@@ -624,13 +720,13 @@ def test_m3_settings_tcp_override_assets_and_stats_clear_contracts(monkeypatch: 
         assert ok
         dup_upload = client.post(
             f"/api/v1/schemes/{scheme_id}/assets",
-            headers=admin_headers,
+            headers=operator_headers,
             files=[("file", ("a.png", encoded.tobytes(), "image/png")), ("assetSetId", (None, asset_set_id)), ("assetSetId", (None, asset_set_id))],
         )
         assert dup_upload.status_code == 422
         uploaded = client.post(
             f"/api/v1/schemes/{scheme_id}/assets",
-            headers=admin_headers,
+            headers=operator_headers,
             files={"file": ("a.png", encoded.tobytes(), "image/png")},
             data={"assetSetId": asset_set_id},
         )
@@ -639,43 +735,43 @@ def test_m3_settings_tcp_override_assets_and_stats_clear_contracts(monkeypatch: 
         listed = client.get(f"/api/v1/schemes/{scheme_id}/assets", params={"assetSetId": asset_set_id})
         assert listed.status_code == 200 and any(a["assetId"] == asset_id for a in listed.json()["assets"])
         # Deleting non-empty asset set returns 409.
-        assert client.delete(f"/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}", headers=admin_headers).status_code == 409
+        assert client.delete(f"/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}", headers=operator_headers).status_code == 409
         # Retaining asset causes 409 on delete, releasing allows 204.
         from uiagent import app as app_module
 
         app_module.frame_store.retain(asset_id)
         del_rev = client.get(f"/api/v1/schemes/{scheme_id}/settings").json()["schemeRevision"]
-        assert client.delete(f"/api/v1/schemes/{scheme_id}/assets/{asset_id}", headers={**admin_headers, "If-Match": str(del_rev)}).status_code == 409
+        assert client.delete(f"/api/v1/schemes/{scheme_id}/assets/{asset_id}", headers={**operator_headers, "If-Match": str(del_rev)}).status_code == 409
         app_module.frame_store.release(asset_id)
-        assert client.delete(f"/api/v1/schemes/{scheme_id}/assets/{asset_id}", headers={**admin_headers, "If-Match": str(del_rev)}).status_code == 204
+        assert client.delete(f"/api/v1/schemes/{scheme_id}/assets/{asset_id}", headers={**operator_headers, "If-Match": str(del_rev)}).status_code == 204
         # Empty but still assigned asset set returns 409 until unassigned.
         del_rev = client.get(f"/api/v1/schemes/{scheme_id}/settings").json()["schemeRevision"]
-        still_assigned = client.delete(f"/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}", headers={**admin_headers, "If-Match": str(del_rev)})
+        still_assigned = client.delete(f"/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}", headers={**operator_headers, "If-Match": str(del_rev)})
         assert still_assigned.status_code == 409
         assert still_assigned.json()["error"]["code"] == "ASSET_SET_IN_USE"
         assert client.put(
             f"/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}/assignment",
-            headers=admin_headers,
+            headers=operator_headers,
             json={"flowId": None},
         ).status_code == 200
         del_rev = client.get(f"/api/v1/schemes/{scheme_id}/settings").json()["schemeRevision"]
-        assert client.delete(f"/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}", headers={**admin_headers, "If-Match": str(del_rev)}).status_code == 204
+        assert client.delete(f"/api/v1/schemes/{scheme_id}/assets/sets/{asset_set_id}", headers={**operator_headers, "If-Match": str(del_rev)}).status_code == 204
 
         # Stats clear idempotency & stale epoch conflict.
-        idem_headers = {**admin_headers, "Idempotency-Key": "11111111-1111-4111-8111-111111111111"}
+        idem_headers = {**operator_headers, "Idempotency-Key": "11111111-1111-4111-8111-111111111111"}
         cleared1 = client.post(f"/api/v1/schemes/{scheme_id}/stats/clear", headers=idem_headers, json={"expectedStatsEpoch": 0})
         assert cleared1.status_code == 200 and cleared1.json()["newEpoch"] == 1
         cleared_repeat = client.post(f"/api/v1/schemes/{scheme_id}/stats/clear", headers=idem_headers, json={"expectedStatsEpoch": 0})
         assert cleared_repeat.status_code == 200 and cleared_repeat.json() == cleared1.json()
         stale_clear = client.post(
             f"/api/v1/schemes/{scheme_id}/stats/clear",
-            headers={**admin_headers, "Idempotency-Key": "22222222-2222-4222-8222-222222222222"},
+            headers={**operator_headers, "Idempotency-Key": "22222222-2222-4222-8222-222222222222"},
             json={"expectedStatsEpoch": 0},
         )
         assert stale_clear.status_code == 409
 
         # Communication retry returns 404 for unknown retryId.
-        assert client.post(f"/api/v1/schemes/{scheme_id}/communication/retry", headers=admin_headers, json={"retryId": "missing"}).status_code == 404
+        assert client.post(f"/api/v1/schemes/{scheme_id}/communication/retry", headers=operator_headers, json={"retryId": "missing"}).status_code == 404
         _ = deepcopy(imported.json())
 
 
@@ -684,7 +780,7 @@ def test_r2_b2_preview_asset_pinned_source_exhausted_cursor_and_surface_action(m
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("UIAGENT_ALLOWED_IMAGE_ROOTS", str(tmp_path))
     with TestClient(app) as client:
-        owner, headers = _use_role(client, "designer")
+        owner, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
@@ -712,7 +808,7 @@ def test_r2_b2_preview_asset_pinned_source_exhausted_cursor_and_surface_action(m
         assert preview_record is not None and (preview_record.image.shape[1], preview_record.image.shape[0]) == (40, 24)
 
         # Cross-session preview assetId reuse must be rejected 403 PREVIEW_FRAME_FORBIDDEN.
-        other, other_headers = _use_role(client, "designer")
+        other, other_headers = _use_role(client, "operator")
         cross_session = client.post(
             f"/api/v1/schemes/{scheme_id}/flows/{flow_id}/preview",
             headers=other_headers,
@@ -721,7 +817,7 @@ def test_r2_b2_preview_asset_pinned_source_exhausted_cursor_and_surface_action(m
         assert cross_session.status_code == 403 and cross_session.json()["error"]["code"] == "PREVIEW_FRAME_FORBIDDEN"
 
         # 2) Exhausted PathMapper image cursor on production flow must NOT break preview (preview uses image_cursor=0).
-        _, headers = _use_role(client, "designer")
+        _, headers = _use_role(client, "operator")
         owner_id = client.get("/api/v1/session").json()["sessionId"]
         disk_img = tmp_path / "disk.png"
         cv2.imwrite(str(disk_img), np.full((30, 50, 3), 180, dtype=np.uint8))
@@ -792,17 +888,17 @@ def test_r2_h1_chat_context_preserves_allowed_catalog_ids() -> None:
     assert "https://evil.example/x" not in context
 
 
-def test_r2_h2_operator_rbac_403_forbidden_across_all_write_routes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_r2_h2_operator_rbac_all_visual_write_routes_are_operator_owned(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("UIAGENT_ALLOWED_IMAGE_ROOTS", str(tmp_path))
     with TestClient(app) as client:
-        _, designer_headers = _use_role(client, "designer")
-        imported = client.post("/api/v1/schemes/import", headers=designer_headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
+        _, operator_headers = _use_role(client, "operator")
+        imported = client.post("/api/v1/schemes/import", headers=operator_headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
         flow_id = imported.json()["manifest"]["flows"][0]["uuid"]
-        created_doc = client.post(f"/api/v1/schemes/{scheme_id}/documents/default", headers=designer_headers).json()
+        created_doc = client.post(f"/api/v1/schemes/{scheme_id}/documents/default", headers=operator_headers).json()
         doc_id = created_doc["documentId"]
         doc_payload = {
             "schemeId": scheme_id,
@@ -830,19 +926,31 @@ def test_r2_h2_operator_rbac_403_forbidden_across_all_write_routes(monkeypatch: 
             client.put(f"/api/v1/schemes/{scheme_id}/path-mapper", headers=op_headers, json={"roots": [str(tmp_path)]}),
             client.delete(f"/api/v1/schemes/{scheme_id}/path-mapper", headers=op_headers),
         ]
-        for resp in checks:
-            assert resp.status_code == 403, f"expected 403 got {resp.status_code}: {resp.text}"
-            assert resp.json()["error"]["code"] == "FORBIDDEN"
+        expected_statuses = [201, 201, 409, 409, 409, 422, 202, 200, 200, 201, 201, 200, 409]
+        assert [response.status_code for response in checks] == expected_statuses, [
+            (response.status_code, response.json() if response.headers.get("content-type", "").startswith("application/json") else "")
+            for response in checks
+        ]
+        assert checks[-1].json()["error"]["code"] == "IF_MATCH_REQUIRED"
 
-        # Designer setting non-loopback tcpOverride via PUT /settings must be rejected 403 TCP_BINDING_DENIED.
-        _, designer_headers = _use_role(client, "designer")
+        # Operator setting non-loopback tcpOverride via PUT /settings is rejected exactly.
+        _, operator_headers = _use_role(client, "operator")
         non_loopback_settings = client.put(
             f"/api/v1/schemes/{scheme_id}/settings",
-            headers=designer_headers,
+            headers=operator_headers,
             json={"expectedSchemeRevision": 1, "tcpOverride": {"host": str(ipaddress.IPv4Address(0x00000000)), "port": 15099}},
         )
         assert non_loopback_settings.status_code == 403
         assert non_loopback_settings.json()["error"]["code"] == "TCP_BINDING_DENIED"
+
+        _, admin_headers = _use_role(client, "admin")
+        denied_visual_reads = [
+            client.get(f"/api/v1/schemes/{scheme_id}/settings", headers=admin_headers),
+            client.get(f"/api/v1/documents/{doc_id}", headers=admin_headers),
+        ]
+        for response in denied_visual_reads:
+            assert response.status_code == 403
+            assert response.json()["error"]["code"] == "FORBIDDEN"
 
 
 def test_r2_h3_online_params_next_run_during_running_readonly_source_and_unified_validation(
@@ -851,7 +959,7 @@ def test_r2_h3_online_params_next_run_during_running_readonly_source_and_unified
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     with TestClient(app) as client:
-        owner, headers = _use_role(client, "designer")
+        owner, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
@@ -928,7 +1036,7 @@ def test_r2_h4_surface_action_scope_role_reset_and_trigger_preview_idempotency(
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     with TestClient(app) as client:
-        _, headers = _use_role(client, "designer")
+        _, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
@@ -1021,7 +1129,7 @@ def test_r2_h6_reset_parameters_dynamic_binding_id_and_unknown_fields(monkeypatc
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     with TestClient(app) as client:
-        _, headers = _use_role(client, "designer")
+        _, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
@@ -1078,7 +1186,7 @@ def test_r2_h7_websocket_welcome_logout_close_4401_and_preview_replay_isolation(
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     with TestClient(app) as client:
-        sess, headers = _use_role(client, "designer")
+        sess, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
@@ -1169,7 +1277,7 @@ def test_r2_m3_asset_assignment_running_block_path_mapper_mappings_if_match_and_
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("UIAGENT_ALLOWED_IMAGE_ROOTS", str(tmp_path))
     with TestClient(app) as client:
-        _, headers = _use_role(client, "admin")
+        _, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
@@ -1221,9 +1329,10 @@ def test_r2_m3_asset_assignment_running_block_path_mapper_mappings_if_match_and_
         assert cleared.json()["previous"] == {"total": 1, "ok": 1}
 
 
-def test_r2_m4_session_cap_login_validation_old_session_revoke_and_bounded_events(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_r2_m4_session_cap_login_validation_old_session_revoke_and_bounded_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from uiagent.session import SessionManager
 
+    monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     mgr = SessionManager(max_sessions=3)
     s1 = mgr.create("operator")
     s2 = mgr.create("operator")
@@ -1233,19 +1342,20 @@ def test_r2_m4_session_cap_login_validation_old_session_revoke_and_bounded_event
     assert mgr.get(s2.cookie_token) is not None and mgr.get(s3.cookie_token) is not None and mgr.get(s4.cookie_token) is not None
 
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
-    monkeypatch.setenv("UIAGENT_DEV_USERNAME", "dev")
-    monkeypatch.setenv("UIAGENT_DEV_PASSWORD_SHA256", hashlib.sha256(b"pass-123").hexdigest())
-    monkeypatch.setenv("UIAGENT_DEV_ALLOWED_ROLES", "operator,designer")
+    sessions.accounts.create("dev", "Dev", "operator", "pass-123")
+    monkeypatch.setattr(app_module, "login_rate_limiter", LoginRateLimiter())
     with TestClient(app) as client:
         # Invalid login payloads rejected 422.
         assert client.post("/api/v1/session/login", content=b"not-json", headers={"Content-Type": "application/json"}).status_code == 422
         assert client.post("/api/v1/session/login", json={"username": "dev", "password": "pass-123", "extra": 1}).status_code == 422
 
         # Re-login revokes previous cookie session.
-        old_sess = client.get("/api/v1/session").json()
+        first_login = client.post("/api/v1/session/login", json={"username": "dev", "password": "pass-123"})
+        assert first_login.status_code == 200
+        old_sess = first_login.json()
         old_cookie = client.cookies.get(SESSION_COOKIE)
         assert old_cookie is not None
-        logged = client.post("/api/v1/session/login", json={"username": "dev", "password": "pass-123", "role": "designer"})
+        logged = client.post("/api/v1/session/login", json={"username": "dev", "password": "pass-123", "role": "operator"})
         assert logged.status_code == 200 and logged.json()["sessionId"] != old_sess["sessionId"]
         assert sessions.get(old_cookie) is None
 
@@ -1289,7 +1399,7 @@ def test_r2_l1_l2_l4_l5_closed_engine_bool_rejection_immutable_raw_and_pinned_tr
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     with TestClient(app) as client:
-        _, headers = _use_role(client, "designer")
+        _, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         scheme_id = imported.json()["schemeId"]
         manifest = imported.json()["manifest"]
@@ -1338,7 +1448,7 @@ def test_r3_settings_omitted_keys_running_busy_and_path_mapper_sync_clear(
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("UIAGENT_ALLOWED_IMAGE_ROOTS", str(tmp_path))
     with TestClient(app) as client:
-        _, headers = _use_role(client, "admin")
+        _, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]
@@ -1430,7 +1540,7 @@ def test_r3_agent_chat_malformed_json_and_non_object_payload(
     monkeypatch.setenv("UIAGENT_START_TCP", "0")
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     with TestClient(app) as client:
-        _, headers = _use_role(client, "designer")
+        _, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
 
@@ -1452,7 +1562,7 @@ def test_r3_delete_path_mapper_if_match_revision_and_settings_sync(
     monkeypatch.setenv("UIAGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("UIAGENT_ALLOWED_IMAGE_ROOTS", str(tmp_path))
     with TestClient(app) as client:
-        _, headers = _use_role(client, "admin")
+        _, headers = _use_role(client, "operator")
         imported = client.post("/api/v1/schemes/import", headers=headers, files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
         assert imported.status_code == 201
         scheme_id = imported.json()["schemeId"]

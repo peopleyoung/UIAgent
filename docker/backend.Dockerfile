@@ -32,7 +32,7 @@ ENV PATH="/opt/venv/bin:$PATH" PYTHONPATH=/app/backend/src
 USER uiagent
 EXPOSE 8000 15088
 HEALTHCHECK --interval=10s --timeout=3s --retries=5 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"
-CMD ["uvicorn", "uiagent.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+CMD ["uvicorn", "uiagent.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-proxy-headers"]
 
 FROM runtime AS test
 COPY --from=test-deps /opt/test-venv /opt/test-venv

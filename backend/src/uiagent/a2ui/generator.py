@@ -249,7 +249,7 @@ def generate(manifest: dict[str, Any]) -> dict[str, Any]:
                 "parameterKey": p["key"],
                 "dataPath": "/parameters/" + bid,
                 "valueType": p["type"],
-                "role": "designer",
+                "role": "operator",
                 "apply": p["applies"],
                 "previewable": p["previewable"],
                 **{k: p[k] for k in ("minimum", "maximum", "step", "enum") if k in p},

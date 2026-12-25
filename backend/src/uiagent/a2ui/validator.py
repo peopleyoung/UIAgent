@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, NoReturn
 from uuid import UUID
@@ -67,8 +68,61 @@ def schema_check(value: Any, schema: dict[str, Any], path: str, code: str) -> No
     errors = list(SchemaValidator(schema).iter_errors(value))
     if errors:
         error = min(errors, key=lambda e: str(list(e.absolute_path)))
-        suffix = "/".join(str(p).replace("~", "~0").replace("/", "~1") for p in error.absolute_path)
-        reject(code, path + ("/" + suffix if suffix else ""), "value violates local schema")
+        absolute_path = list(error.absolute_path)
+        validator = str(getattr(error, "validator", ""))
+        validator_value = getattr(error, "validator_value", None)
+        detail = "value violates local schema"
+        if validator == "additionalProperties" and validator_value is False:
+            error_schema = getattr(error, "schema", {})
+            properties = error_schema.get("properties", {}) if isinstance(error_schema, dict) else {}
+            patterns = error_schema.get("patternProperties", {}) if isinstance(error_schema, dict) else {}
+            instance = getattr(error, "instance", None)
+            unexpected = []
+            if isinstance(instance, dict):
+                unexpected = [
+                    str(key)
+                    for key in instance
+                    if key not in properties
+                    and not any(re.search(pattern, str(key)) for pattern in patterns if isinstance(pattern, str))
+                ]
+            if unexpected:
+                unexpected.sort()
+                absolute_path.append(unexpected[0])
+                shown = ", ".join(repr(item[:80]) for item in unexpected[:5])
+                detail = f"unknown property {shown} is not allowed"
+            else:
+                detail = "object contains a property that is not allowed"
+        elif validator == "type":
+            instance = getattr(error, "instance", None)
+            if instance is None:
+                actual_type = "null"
+            elif isinstance(instance, bool):
+                actual_type = "boolean"
+            elif isinstance(instance, dict):
+                actual_type = "object"
+            elif isinstance(instance, list):
+                actual_type = "array"
+            elif isinstance(instance, str):
+                actual_type = "string"
+            elif isinstance(instance, int):
+                actual_type = "integer"
+            elif isinstance(instance, float):
+                actual_type = "number"
+            else:
+                actual_type = "unsupported"
+            expected_type = json.dumps(validator_value, ensure_ascii=True, separators=(",", ":"))[:120]
+            detail = f"expected type {expected_type}, received {actual_type}"
+        elif validator == "enum":
+            detail = "value is outside the allowed enum values " + json.dumps(validator_value, ensure_ascii=False, separators=(",", ":"))[:240]
+        elif validator == "const":
+            detail = "value does not match the required constant"
+        elif validator in {"minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "minLength", "maxLength", "minItems", "maxItems"}:
+            detail = f"value violates {validator} constraint ({validator_value})"
+        elif validator == "required":
+            missing = re.search(r"'([^']+)' is a required property", str(getattr(error, "message", "")))
+            detail = f"required property {missing.group(1)!r} is missing" if missing else "a required property is missing"
+        suffix = "/".join(str(p).replace("~", "~0").replace("/", "~1") for p in absolute_path)
+        reject(code, path + ("/" + suffix if suffix else ""), detail)
 
 
 def pointer(value: Any, path: str) -> Any:

@@ -49,13 +49,13 @@ def _ensure_scheme_imported() -> str:
     if app_module.scheme is None:
         from fastapi.testclient import TestClient
 
-        admin_sess = app_module.sessions.create("admin")
+        operator_sess = app_module.sessions.create("operator")
         with TestClient(app_module.app) as client:
-            client.cookies.set("uiagent_session", admin_sess.cookie_token)
+            client.cookies.set("uiagent_session", operator_sess.cookie_token)
             res = client.post(
                 "/api/v1/schemes/import",
                 files={"file": (SAMPLE_PATH.name, SAMPLE_PATH.read_bytes(), "application/json")},
-                headers={"X-CSRF-Token": admin_sess.csrf_token},
+                headers={"X-CSRF-Token": operator_sess.csrf_token},
             )
             assert res.status_code in {200, 201}, res.text
     assert app_module.scheme is not None

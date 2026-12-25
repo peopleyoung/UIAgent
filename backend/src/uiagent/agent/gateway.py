@@ -3,12 +3,16 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
+import re
 import socket
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
+
+_LOGGER = logging.getLogger(__name__)
 
 import httpcore2
 import httpx2
@@ -31,9 +35,12 @@ GATEWAY_SECURITY_ERROR_CODES = frozenset({
 
 
 class GatewayError(ValueError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, status_code: int | None = None, elapsed_ms: int | None = None, detail: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.status_code = status_code
+        self.elapsed_ms = elapsed_ms
+        self.detail = detail
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +50,7 @@ class GatewaySettings:
     api_key: str = field(repr=False)
     allowed_hosts: tuple[str, ...]
     allow_loopback: bool = False
-    timeout_seconds: float = 15.0
+    timeout_seconds: float = 50.0
     max_tokens: int = 2048
 
     @property
@@ -126,7 +133,7 @@ def parse_settings(
     allowed_hosts: list[str] | tuple[str, ...],
     *,
     allow_loopback: bool = False,
-    timeout_seconds: float = 15.0,
+    timeout_seconds: float = 50.0,
     max_tokens: int = 2048,
 ) -> GatewaySettings:
     try:
@@ -240,41 +247,60 @@ async def validate_destination(settings: GatewaySettings) -> str:
 
 
 async def request_json(settings: GatewaySettings, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    started = monotonic()
     parsed = urlsplit(settings.base_url)
     hostname = parsed.hostname
     if hostname is None:
         raise GatewayError("GATEWAY_URL_INVALID")
-    pinned_address = await validate_destination(settings)
-    headers = {"Authorization": f"Bearer {settings.api_key}"}
-    url = settings.base_url + path
     try:
-        async with httpx2.AsyncClient(
-            timeout=settings.timeout_seconds,
-            follow_redirects=False,
-            trust_env=False,
-            transport=_PinnedHTTPTransport(hostname.encode("idna").decode("ascii"), pinned_address),
-        ) as client:
-            method = "GET" if payload is None else "POST"
-            async with client.stream(method, url, headers=headers, json=payload) as response:
-                if response.is_redirect:
-                    raise GatewayError("GATEWAY_REDIRECT_DENIED")
-                if response.status_code in {401, 403}:
-                    raise GatewayError("GATEWAY_AUTH_FAILED")
-                if response.status_code >= 400:
-                    raise GatewayError("GATEWAY_UPSTREAM_ERROR")
-                body_bytes = bytearray()
-                async for chunk in response.aiter_bytes():
-                    body_bytes.extend(chunk)
-                    if len(body_bytes) > 1024 * 1024:
-                        raise GatewayError("GATEWAY_RESPONSE_LIMIT")
-        body = json.loads(body_bytes)
-        if not isinstance(body, dict):
-            raise GatewayError("GATEWAY_INVALID_RESPONSE")
-        return body
+        async with asyncio.timeout(settings.timeout_seconds):
+            pinned_address = await validate_destination(settings)
+            headers = {"Authorization": f"Bearer {settings.api_key}"}
+            url = settings.base_url + path
+            async with httpx2.AsyncClient(
+                timeout=settings.timeout_seconds,
+                follow_redirects=False,
+                trust_env=False,
+                transport=_PinnedHTTPTransport(hostname.encode("idna").decode("ascii"), pinned_address),
+            ) as client:
+                method = "GET" if payload is None else "POST"
+                async with client.stream(method, url, headers=headers, json=payload) as response:
+                    if response.is_redirect:
+                        raise GatewayError("GATEWAY_REDIRECT_DENIED")
+                    if response.status_code in {401, 403}:
+                        error = GatewayError("GATEWAY_AUTH_FAILED", status_code=response.status_code, elapsed_ms=round((monotonic() - started) * 1000))
+                        _log_upstream_failure(error)
+                        raise error
+                    if response.status_code >= 400:
+                        excerpt = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            excerpt.extend(chunk[: 512 - len(excerpt)])
+                            if len(excerpt) >= 512:
+                                break
+                        detail = _redact_upstream_detail(bytes(excerpt).decode("utf-8", errors="replace"), settings.api_key)
+                        error = GatewayError(
+                            "GATEWAY_UPSTREAM_ERROR",
+                            status_code=response.status_code,
+                            elapsed_ms=round((monotonic() - started) * 1000),
+                            detail=detail,
+                        )
+                        _log_upstream_failure(error)
+                        raise error
+                    body_bytes = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body_bytes.extend(chunk)
+                        if len(body_bytes) > 1024 * 1024:
+                            raise GatewayError("GATEWAY_RESPONSE_LIMIT")
+            body = json.loads(body_bytes)
+            if not isinstance(body, dict):
+                raise GatewayError("GATEWAY_INVALID_RESPONSE")
+            return body
     except GatewayError:
         raise
-    except httpx2.TimeoutException as exc:
-        raise GatewayError("GATEWAY_TIMEOUT") from exc
+    except (TimeoutError, httpx2.TimeoutException) as exc:
+        error = GatewayError("GATEWAY_TIMEOUT", elapsed_ms=round((monotonic() - started) * 1000))
+        _log_upstream_failure(error)
+        raise error from exc
     except httpx2.HTTPError as exc:
         raise GatewayError("GATEWAY_CONNECTION_FAILED") from exc
     except (ValueError, TypeError) as exc:
@@ -298,6 +324,25 @@ async def complete(settings: GatewaySettings, messages: list[dict[str, str]]) ->
             "messages": messages,
             "temperature": 0,
             "max_tokens": settings.max_tokens,
-            "response_format": {"type": "json_object"},
         },
+    )
+
+
+def _redact_upstream_detail(value: str, api_key: str) -> str:
+    text = value[:512]
+    if api_key:
+        text = text.replace(api_key, "[redacted]")
+    text = re.sub(r"(?i)bearer\s+[^\s\"',}]+", "Bearer [redacted]", text)
+    text = re.sub(r'(?i)(authorization|api[_-]?key|access[_-]?token|secret)(\s*[=:]\s*)["\']?[^\s\"\',}]+', r"\1\2[redacted]", text)
+    text = " ".join(text.split())
+    return text[:240]
+
+
+def _log_upstream_failure(error: GatewayError) -> None:
+    _LOGGER.warning(
+        "LLM upstream request failed code=%s status=%s elapsed_ms=%s detail=%s",
+        error.code,
+        error.status_code if error.status_code is not None else "none",
+        error.elapsed_ms if error.elapsed_ms is not None else "unknown",
+        error.detail or "none",
     )

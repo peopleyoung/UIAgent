@@ -62,7 +62,7 @@ describe('ActionBridge', () => {
     const activeId = '00000000-0000-4000-8000-000000000123'
     const bridge = createActionBridge(() => doc, {
       schemeId: 'scheme-id',
-      role: 'designer',
+      role: 'operator',
       confirm,
       fetcher,
       getActiveSurfaceId: () => activeId,
@@ -81,18 +81,58 @@ describe('ActionBridge', () => {
     expect(JSON.stringify(doc.a2uiDocument.createSurface.dataModel)).toBe(before)
   })
 
-  it('rejects stale surfaces, unbound components, mismatched UUIDs and viewer actions', async () => {
+  it('rejects stale surfaces, unbound components, mismatched UUIDs and operator actions', async () => {
     const doc = createDemoDocument()
     const trigger = doc.a2uiDocument.createSurface.components.find((component) => component.component === 'TriggerButton')!
     doc.bindingSpec.actions = [{ componentId: trigger.id, actionName: 'trigger.run', scope: { flowIds: trigger.flowIds } }]
-    const bridge = createActionBridge(() => doc, { schemeId: 'scheme-id', role: 'operator', confirm: () => true, fetcher: vi.fn<typeof fetch>(async () => new Response(null, { status: 204 })) })
-    const action = { surfaceId: doc.a2uiDocument.createSurface.surfaceId, componentId: trigger.id, name: 'trigger.run', context: { triggerId: '00000000-0000-4000-8000-000000000000' } }
+    const fetcher = vi.fn<typeof fetch>(async () => new Response(null, { status: 204 }))
+    const bridge = createActionBridge(() => doc, { schemeId: 'scheme-id', role: 'operator', confirm: () => true, fetcher })
+    const actionContext = (trigger.action as { event: { context: { triggerId: string } } }).event.context
+    const action = { surfaceId: doc.a2uiDocument.createSurface.surfaceId, componentId: trigger.id, name: 'trigger.run', context: { triggerId: actionContext.triggerId } }
 
     await expect(bridge({ ...action, surfaceId: 'stale-surface' })).rejects.toThrow('not active')
     await expect(bridge({ ...action, componentId: 'not-present' })).rejects.toThrow('not active')
-    await expect(bridge(action)).rejects.toThrow('does not match')
-    const viewerBridge = createActionBridge(() => doc, { schemeId: 'scheme-id', role: 'viewer', confirm: () => true })
-    await expect(viewerBridge(action)).rejects.toThrow('Current role cannot run this action')
+    const unboundBridge = createActionBridge(() => doc, { schemeId: 'scheme-id', role: 'operator', confirm: () => true, fetcher })
+    doc.bindingSpec.actions = []
+    await expect(unboundBridge(action)).rejects.toThrow('no matching server binding')
+    doc.bindingSpec.actions = [{ componentId: trigger.id, actionName: 'trigger.run', scope: { flowIds: trigger.flowIds } }]
+    const adminBridge = createActionBridge(() => doc, { schemeId: 'scheme-id', role: 'admin', confirm: () => true, fetcher })
+    await expect(adminBridge(action)).rejects.toThrow('Current role cannot run this action')
+    expect(fetcher).not.toHaveBeenCalled()
+  })
+
+  it('refreshes current scheme and parameter revisions after a 409 before retrying a proposal', async () => {
+    const doc = createDemoDocument()
+    const panel = doc.a2uiDocument.createSurface.components.find((component) => component.component === 'ParamControlPanel')!
+    const binding = {
+      id: '00000000-0000-4000-8000-000000000052', componentId: panel.id,
+      flowId: '00000000-0000-4000-8000-000000000053', nodeId: '00000000-0000-4000-8000-000000000054',
+      parameterKey: 'threshold', valueType: 'integer', role: 'operator', apply: 'next-run', previewable: true,
+    }
+    doc.bindingSpec.paramBindings = [binding]
+    panel.onPropose = { event: { name: 'param.propose' } }
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { code: 'PARAMETER_REVISION_CONFLICT' } }), { status: 409 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ parameterRevision: 15, accepted: [{ nodeId: binding.nodeId, key: binding.parameterKey, value: 144 }] }), { status: 200 }))
+    const setParameterRevision = vi.fn()
+    const refreshRevisions = vi.fn(async () => ({
+      schemeRevision: 12,
+      parameterRevision: 14,
+      nodes: [{ uuid: binding.nodeId, flowId: binding.flowId, parameters: [{ key: binding.parameterKey, writable: true }] }],
+    }))
+    const bridge = createActionBridge(() => doc, {
+      schemeId: 'scheme-id', role: 'operator', confirm: () => true, fetcher,
+      getSchemeRevision: () => 8, getParameterRevision: () => 9,
+      refreshRevisions, setParameterRevision,
+    })
+
+    await bridge({ surfaceId: doc.a2uiDocument.createSurface.surfaceId, componentId: panel.id, name: 'param.propose', context: { bindingId: binding.id, value: 144 } })
+
+    expect(refreshRevisions).toHaveBeenCalledOnce()
+    expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toMatchObject({ expectedSchemeRevision: 8, expectedParameterRevision: 9 })
+    expect(JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body))).toMatchObject({ expectedSchemeRevision: 12, expectedParameterRevision: 14 })
+    expect(setParameterRevision).toHaveBeenNthCalledWith(1, 14)
+    expect(setParameterRevision).toHaveBeenNthCalledWith(2, 15)
   })
 
   it('submits a declared parameter proposal from a value control without an action-list entry', async () => {
@@ -105,7 +145,7 @@ describe('ActionBridge', () => {
       nodeId: '00000000-0000-4000-8000-000000000004',
       parameterKey: 'threshold',
       valueType: 'integer',
-      role: 'designer',
+      role: 'operator',
       apply: 'next-run',
       previewable: true,
     }
@@ -113,7 +153,7 @@ describe('ActionBridge', () => {
     panel.onPropose = { event: { name: 'param.propose' } }
     const fetcher = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ parameterRevision: 2, accepted: [] }), { status: 200 }))
     const bridge = createActionBridge(() => doc, {
-      schemeId: 'scheme-id', role: 'designer', confirm: () => true, fetcher,
+      schemeId: 'scheme-id', role: 'operator', confirm: () => true, fetcher,
       getSchemeRevision: () => 1, getParameterRevision: () => 1,
       setParameterRevision: vi.fn(), csrfToken: 'csrf-token',
     })
@@ -135,12 +175,12 @@ describe('ActionBridge', () => {
       parameterKey: 'threshold',
       dataPath: '/parameters/00000000-0000-4000-8000-000000000012',
       valueType: 'integer',
-      role: 'designer',
+      role: 'operator',
       apply: 'next-run',
       previewable: true,
     }
     doc.bindingSpec.paramBindings = [binding]
-    doc.bindingSpec.actions = [{ componentId: panel.id, actionName: 'param.reset', scope: { role: 'designer' } }]
+    doc.bindingSpec.actions = [{ componentId: panel.id, actionName: 'param.reset', scope: { role: 'operator' } }]
     doc.a2uiDocument.createSurface.dataModel = { parameters: { [binding.id]: 100 } }
     panel.previewEnabled = true
     panel.onPropose = { event: { name: 'param.propose' } }
@@ -159,7 +199,7 @@ describe('ActionBridge', () => {
     const confirm = vi.fn(() => false)
     const bridge = createActionBridge(() => doc, {
       schemeId: 'scheme-id',
-      role: 'designer',
+      role: 'operator',
       confirm,
       fetcher,
       getSchemeRevision: () => 1,

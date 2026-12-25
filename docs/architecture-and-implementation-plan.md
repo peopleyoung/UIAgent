@@ -591,7 +591,7 @@ type ActionBinding =
   | {
       id:string; componentId:string;
       actionName:"trigger.run"|"stats.clear"|"engine.stop";
-      scope:{flowIds:string[]; role:"operator"|"designer"};
+      scope:{flowIds:string[]; role:"operator"};
       confirm:boolean; cooldownMs:number;
     }
   | {
@@ -603,7 +603,7 @@ type ParameterBinding = {
   id:string; componentId:string; flowId:string; nodeId:string; parameterKey:string;
   dataPath:string; valueType:"integer"|"number"|"boolean"|"string";
   minimum?:number; maximum?:number; step?:number; enum?:unknown[];
-  role:"designer"; apply:"next-run"|"idle-only"; previewable:boolean;
+  role:"operator"; apply:"next-run"|"idle-only"; previewable:boolean;
 };
 ```
 

@@ -30,7 +30,7 @@ class ReadBinding(StrictModel):
 
 class Scope(StrictModel):
     flowIds: list[str] = Field(min_length=1)
-    role: Literal["operator", "designer"]
+    role: Literal["operator"]
 
 
 class ExecuteAction(StrictModel):
@@ -81,7 +81,7 @@ class ParameterBinding(StrictModel):
     maximum: float | None = None
     step: float | None = Field(default=None, gt=0)
     enum: list[Any] | None = None
-    role: Literal["designer"]
+    role: Literal["operator"]
     apply: Literal["next-run", "idle-only"]
     previewable: bool
 

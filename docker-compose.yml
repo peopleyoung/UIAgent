@@ -16,13 +16,19 @@ services:
       UIAGENT_LLM_BASE_URL: ${UIAGENT_LLM_BASE_URL:-}
       UIAGENT_LLM_API_KEY: ${UIAGENT_LLM_API_KEY:-}
       UIAGENT_LLM_MODEL: ${UIAGENT_LLM_MODEL:-}
-      UIAGENT_LLM_TIMEOUT_SECONDS: ${UIAGENT_LLM_TIMEOUT_SECONDS:-15}
+      UIAGENT_LLM_TIMEOUT_SECONDS: ${UIAGENT_LLM_TIMEOUT_SECONDS:-50}
+      UIAGENT_AGENT_CHAT_TOTAL_TIMEOUT_SECONDS: ${UIAGENT_AGENT_CHAT_TOTAL_TIMEOUT_SECONDS:-105}
       UIAGENT_LLM_MAX_TOKENS: ${UIAGENT_LLM_MAX_TOKENS:-2048}
       UIAGENT_LLM_ALLOWED_HOSTS: ${UIAGENT_LLM_ALLOWED_HOSTS:-}
       UIAGENT_DEV_USERNAME: ${UIAGENT_DEV_USERNAME:-}
       UIAGENT_DEV_PASSWORD_SHA256: ${UIAGENT_DEV_PASSWORD_SHA256:-}
       UIAGENT_DEV_ALLOWED_ROLES: ${UIAGENT_DEV_ALLOWED_ROLES:-operator}
+      UIAGENT_ADMIN_USERNAME: ${UIAGENT_ADMIN_USERNAME:-}
+      UIAGENT_ADMIN_PASSWORD: ${UIAGENT_ADMIN_PASSWORD:-}
+      UIAGENT_ADMIN_PASSWORD_SHA256: ${UIAGENT_ADMIN_PASSWORD_SHA256:-}
+      UIAGENT_ADMIN_DISPLAY_NAME: ${UIAGENT_ADMIN_DISPLAY_NAME:-}
       UIAGENT_SESSION_SECURE: ${UIAGENT_SESSION_SECURE:-false}
+      UIAGENT_TRUSTED_PROXY_CIDRS: ${UIAGENT_TRUSTED_PROXY_CIDRS:-172.30.0.2/32}
       UIAGENT_DATA_DIR: "/var/lib/uiagent/data"
     ports:
       - "${UIAGENT_HTTP_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_HTTP_PUBLISH_PORT:-8188}:8000"
@@ -43,7 +49,10 @@ services:
       - "${UIAGENT_IMAGE_ROOT:-./assets}:/mnt/uiagent-images:ro"
       - uiagent-logs:/var/log/uiagent
       - ./examples:/app/examples:ro
-    networks: [uiagent-net]
+    # Keep the backend address distinct from the frontend's fixed .2 proxy IP.
+    networks:
+      uiagent-net:
+        ipv4_address: ${UIAGENT_BACKEND_CONTAINER_IP:-172.30.0.3}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"]
       interval: 10s
@@ -72,7 +81,9 @@ services:
       options:
         max-size: "5m"
         max-file: "2"
-    networks: [uiagent-net]
+    networks:
+      uiagent-net:
+        ipv4_address: ${UIAGENT_NGINX_CONTAINER_IP:-172.30.0.2}
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
       interval: 10s
@@ -93,6 +104,9 @@ services:
 networks:
   uiagent-net:
     name: uiagent-net
+    ipam:
+      config:
+        - subnet: ${UIAGENT_COMPOSE_SUBNET:-172.30.0.0/24}
 volumes:
   uiagent-data:
     name: uiagent-data

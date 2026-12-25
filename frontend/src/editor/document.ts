@@ -84,6 +84,7 @@ function commit(state: EditorState, next: DocumentState, selected = state.select
 
 export type Command =
   | { type: 'select'; id: string | undefined }
+  | { type: 'schemeRevision'; revision: number }
   | { type: 'move'; id: string; dx: number; dy: number }
   | { type: 'resize'; id: string; dw: number; dh: number }
   | { type: 'add'; name: VisionComponentName }
@@ -94,6 +95,7 @@ export type Command =
 
 export function reducer(state: EditorState, command: Command): EditorState {
   if (command.type === 'select') return { ...state, selected: command.id }
+  if (command.type === 'schemeRevision') return { ...state, doc: { ...state.doc, schemeRevision: command.revision } }
   if (command.type === 'undo') {
     const prior = state.undo.at(-1)
     return prior ? { ...state, doc: prior, undo: state.undo.slice(0, -1), redo: [...state.redo, copy(state.doc)].slice(-100), dirty: true, error: undefined } : state

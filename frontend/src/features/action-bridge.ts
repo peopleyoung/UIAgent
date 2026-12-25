@@ -5,7 +5,7 @@ import { createUuid } from '../utils/uuid'
 
 export type ActionContext = {
   schemeId: string
-  role: 'operator' | 'designer' | 'admin' | 'viewer'
+  role: 'operator' | 'admin'
   confirm: (message: string) => boolean
   fetcher?: typeof fetch
   getActiveSurfaceId?: () => string
@@ -13,12 +13,24 @@ export type ActionContext = {
   csrfToken?: string
   getSchemeRevision?: () => number
   getParameterRevision?: () => number
+  refreshRevisions?: () => Promise<{
+    schemeRevision: number
+    parameterRevision: number
+    nodes: Array<{ uuid: string; flowId: string; parameters: Array<{ key: string; writable: boolean }> }>
+  } | undefined>
   setParameterRevision?: (revision: number) => void
   getSessionId?: () => string
   getLiveDataModel?: () => JsonRecord | undefined
   onPreviewAccepted?: (runId: string) => void
   onParameterAccepted?: (bindingId: string, value: unknown) => void
   getStatsEpoch?: () => number
+}
+
+function bindingExistsInManifest(binding: JsonRecord, nodes: Array<{ uuid: string; flowId: string; parameters: Array<{ key: string; writable: boolean }> }>): boolean {
+  if (typeof binding.nodeId !== 'string' || typeof binding.flowId !== 'string' || typeof binding.parameterKey !== 'string') return false
+  return nodes.some((node) => node.uuid === binding.nodeId
+    && node.flowId === binding.flowId
+    && node.parameters.some((parameter) => parameter.key === binding.parameterKey && parameter.writable))
 }
 
 export function createActionBridge(getDocument: () => DocumentState, context: ActionContext): UiAction {
@@ -38,7 +50,7 @@ export function createActionBridge(getDocument: () => DocumentState, context: Ac
     const declaredName = typeof actionEvent === 'object' && actionEvent !== null ? (actionEvent as JsonRecord).name : undefined
     const allowedUnbound = (name === 'param.propose' && declaredName === name) || (name === 'param.preview' && component.component === 'ParamControlPanel' && component.previewEnabled === true)
     if (!binding && !allowedUnbound) throw new Error('A2UI action has no matching server binding')
-    if (context.role === 'viewer' || (name !== 'trigger.run' && context.role !== 'designer' && context.role !== 'admin')) {
+    if (context.role !== 'operator') {
       throw new Error('Current role cannot run this action')
     }
     const fetcher = context.fetcher ?? fetch
@@ -90,19 +102,30 @@ export function createActionBridge(getDocument: () => DocumentState, context: Ac
       return
     }
     if (name === 'param.propose' || name === 'param.reset') {
-      if (context.role === 'operator') throw new Error('当前角色不能修改参数')
       const paramBindings = (doc.bindingSpec.paramBindings as JsonRecord[] | undefined) ?? []
       const bindingId = typeof args.bindingId === 'string' ? args.bindingId : undefined
       const binding = bindingId ? paramBindings.find((item) => item.id === bindingId && item.componentId === source) : undefined
       const revision = context.getParameterRevision?.() ?? 1
       if (name === 'param.propose') {
         if (!binding || binding.apply === 'idle-only') throw new Error('参数绑定不允许在线修改')
-        const response = await fetcher(`/api/v1/schemes/${encodeURIComponent(context.schemeId)}/parameters`, {
-          method: 'PATCH', headers: requestHeaders(), credentials: 'same-origin',
-          body: JSON.stringify({ expectedSchemeRevision: context.getSchemeRevision?.() ?? doc.schemeRevision, expectedParameterRevision: revision, changes: [{ flowId: binding.flowId, nodeId: binding.nodeId, key: binding.parameterKey, value: args.value }] }),
-        })
-        const result = await response.json() as { parameterRevision?: number; accepted?: JsonRecord[] }
-        if (!response.ok || !result.parameterRevision || !Array.isArray(result.accepted)) throw new Error(`Parameter update failed with HTTP ${response.status}`)
+        let expectedSchemeRevision = context.getSchemeRevision?.() ?? doc.schemeRevision
+        let expectedParameterRevision = revision
+        let response: Response | undefined
+        let result: { parameterRevision?: number; accepted?: JsonRecord[] } = {}
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          response = await fetcher(`/api/v1/schemes/${encodeURIComponent(context.schemeId)}/parameters`, {
+            method: 'PATCH', headers: requestHeaders(), credentials: 'same-origin',
+            body: JSON.stringify({ expectedSchemeRevision, expectedParameterRevision, changes: [{ flowId: binding.flowId, nodeId: binding.nodeId, key: binding.parameterKey, value: args.value }] }),
+          })
+          result = await response.json() as typeof result
+          if (response.status !== 409 || attempt > 0) break
+          const latest = await context.refreshRevisions?.()
+          if (!latest || !bindingExistsInManifest(binding, latest.nodes)) throw new Error('方案已更新，当前参数绑定已失效，请重新加载文档')
+          context.setParameterRevision?.(latest.parameterRevision)
+          expectedSchemeRevision = latest.schemeRevision
+          expectedParameterRevision = latest.parameterRevision
+        }
+        if (!response?.ok || !result.parameterRevision || !Array.isArray(result.accepted)) throw new Error(`Parameter update failed with HTTP ${response?.status ?? 409}`)
         context.setParameterRevision?.(result.parameterRevision)
         const acceptedEntry = result.accepted.find((item) => item.nodeId === binding.nodeId && item.key === binding.parameterKey)
         const committedValue = acceptedEntry && 'value' in acceptedEntry ? acceptedEntry.value : args.value
@@ -113,12 +136,27 @@ export function createActionBridge(getDocument: () => DocumentState, context: Ac
       const actionBinding = bindings.find((item) => item.componentId === source && item.actionName === name)
       const scope = String(args.scope ?? actionBinding?.scope ?? 'scheme')
       const target = (args.target ?? actionBinding?.target ?? {}) as JsonRecord
-      const response = await fetcher(`/api/v1/schemes/${encodeURIComponent(context.schemeId)}/parameters/reset`, {
-        method: 'POST', headers: requestHeaders(), credentials: 'same-origin',
-        body: JSON.stringify({ bindingId, scope, target, expectedSchemeRevision: context.getSchemeRevision?.() ?? doc.schemeRevision, expectedParameterRevision: revision }),
-      })
-      const result = await response.json() as { parameterRevision?: number; accepted?: JsonRecord[] }
-      if (!response.ok || !result.parameterRevision) throw new Error(`Parameter reset failed with HTTP ${response.status}`)
+      let expectedSchemeRevision = context.getSchemeRevision?.() ?? doc.schemeRevision
+      let expectedParameterRevision = revision
+      let response: Response | undefined
+      let result: { parameterRevision?: number; accepted?: JsonRecord[] } = {}
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        response = await fetcher(`/api/v1/schemes/${encodeURIComponent(context.schemeId)}/parameters/reset`, {
+          method: 'POST', headers: requestHeaders(), credentials: 'same-origin',
+          body: JSON.stringify({ bindingId, scope, target, expectedSchemeRevision, expectedParameterRevision }),
+        })
+        result = await response.json() as typeof result
+        if (response.status !== 409 || attempt > 0) break
+        const latest = await context.refreshRevisions?.()
+        const resetBindings = paramBindings.filter((item) => item.componentId === source && (!bindingId || item.id === bindingId))
+        if (!latest || !resetBindings.length || !resetBindings.every((item) => bindingExistsInManifest(item, latest.nodes))) {
+          throw new Error('方案已更新，当前参数绑定已失效，请重新加载文档')
+        }
+        context.setParameterRevision?.(latest.parameterRevision)
+        expectedSchemeRevision = latest.schemeRevision
+        expectedParameterRevision = latest.parameterRevision
+      }
+      if (!response?.ok || !result.parameterRevision) throw new Error(`Parameter reset failed with HTTP ${response?.status ?? 409}`)
       context.setParameterRevision?.(result.parameterRevision)
       for (const accepted of result.accepted ?? []) {
         const targetBinding = paramBindings.find((item) => item.nodeId === accepted.nodeId && item.parameterKey === accepted.key)
@@ -127,7 +165,7 @@ export function createActionBridge(getDocument: () => DocumentState, context: Ac
       return
     }
     if (name === 'param.preview') {
-      if (context.role !== 'designer' && context.role !== 'admin') throw new Error('当前角色不能运行试算预览')
+      if (context.role !== 'operator') throw new Error('当前角色不能运行试算预览')
       const paramBindings = (doc.bindingSpec.paramBindings as JsonRecord[] | undefined) ?? []
       const candidate = paramBindings.find((item) => item.componentId === source && item.previewable === true)
       if (!candidate || typeof candidate.flowId !== 'string' || !context.getSessionId) throw new Error('缺少可预览参数绑定或会话')

@@ -155,6 +155,11 @@ class DocumentStore:
         items, _ = self.list_page(scheme_id, limit=200)
         return items
 
+    def list_scheme_ids(self) -> builtins.list[str]:
+        with self.connection() as c:
+            rows = c.execute("SELECT DISTINCT scheme_id FROM documents ORDER BY scheme_id").fetchall()
+        return [str(row["scheme_id"]) for row in rows]
+
     def get(self, document_id: str, revision: int | None = None) -> dict[str, Any]:
         with self.connection() as c:
             return self._get_in_tx(c, document_id, revision)

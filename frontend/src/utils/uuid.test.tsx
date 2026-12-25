@@ -40,18 +40,18 @@ describe('createUuid (non-secure HTTP context compatibility)', () => {
     expect(value).toMatch(UUID_V4_RE)
   })
 
-  it('renders App and initializes demo document without throwing when crypto.randomUUID is undefined', () => {
+  it('renders App and initializes demo document without throwing when crypto.randomUUID is undefined', async () => {
     const origCrypto = globalThis.crypto
     vi.stubGlobal('crypto', {
       randomUUID: undefined,
       getRandomValues: origCrypto.getRandomValues.bind(origCrypto),
     })
-    vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 401, json: async () => ({}) })))
 
     const demo = createDemoDocument()
     expect(demo.a2uiDocument.createSurface.surfaceId).toMatch(UUID_V4_RE)
 
     render(<App />)
-    expect(screen.getByText('UIAgent')).toBeTruthy()
+    expect(await screen.findByText('UIAgent')).toBeTruthy()
   })
 })

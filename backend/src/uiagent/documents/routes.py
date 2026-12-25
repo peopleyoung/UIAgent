@@ -70,6 +70,34 @@ def clean_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def normalize_legacy_roles(payload: dict[str, Any]) -> dict[str, Any]:
+    """Map the retired designer binding role to the current operator role.
+
+    Older document snapshots and exported templates can outlive the role
+    vocabulary that produced them. Keep this migration narrowly scoped to the
+    persisted BindingSpec fields that carry an authorization role.
+    """
+    binding_spec = payload.get("bindingSpec")
+    if not isinstance(binding_spec, dict):
+        return payload
+
+    actions = binding_spec.get("actions")
+    if isinstance(actions, list):
+        for action in actions:
+            if not isinstance(action, dict):
+                continue
+            scope = action.get("scope")
+            if isinstance(scope, dict) and scope.get("role") == "designer":
+                scope["role"] = "operator"
+
+    parameter_bindings = binding_spec.get("paramBindings")
+    if isinstance(parameter_bindings, list):
+        for binding in parameter_bindings:
+            if isinstance(binding, dict) and binding.get("role") == "designer":
+                binding["role"] = "operator"
+    return payload
+
+
 def _operator_from(request: Request) -> str:
     value = request.headers.get("x-operator", "").strip()
     return value[:64] if value else "local"
@@ -78,15 +106,17 @@ def _operator_from(request: Request) -> str:
 def router(
     manifest_for: Callable[[str], dict[str, Any]],
     publish: Callable[[dict[str, Any]], Awaitable[None]],
-    require_designer: Callable[[Request], Any] | None = None,
+    require_operator: Callable[[Request], Any] | None = None,
+    on_document_saved: Callable[[str], None] | None = None,
 ) -> APIRouter:
     routes = APIRouter(prefix="/api/v1")
 
-    def enforce_designer(request: Request) -> None:
-        if require_designer is not None:
-            require_designer(request)
+    def enforce_operator(request: Request) -> None:
+        if require_operator is not None:
+            require_operator(request)
 
     def validated(payload: dict[str, Any]) -> dict[str, Any]:
+        normalize_legacy_roles(payload)
         clean_payload(payload)
         manifest = manifest_for(payload["schemeId"])
         if payload["expectedSchemeRevision"] != manifest["schemeRevision"]:
@@ -96,6 +126,8 @@ def router(
 
     async def saved(result: dict[str, Any]) -> dict[str, Any]:
         await publish({"type": "document.saved", "documentId": result["documentId"], "revision": result["revision"]})
+        if on_document_saved is not None:
+            on_document_saved(str(result["documentId"]))
         return result
 
     @routes.get("/documents")
@@ -106,7 +138,7 @@ def router(
 
     @routes.post("/documents", status_code=201)
     async def create_document(payload: dict[str, Any], request: Request) -> dict[str, Any]:
-        enforce_designer(request)
+        enforce_operator(request)
         return await saved(store().save(validated(payload), operator=_operator_from(request), summary="create"))
 
     @routes.get("/documents/{document_id}")
@@ -115,7 +147,7 @@ def router(
 
     @routes.put("/documents/{document_id}")
     async def put_document(document_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
-        enforce_designer(request)
+        enforce_operator(request)
         match = request.headers.get("if-match", "").strip('"')
         if not match.isdigit():
             raise StoreError(409, "IF_MATCH_REQUIRED")
@@ -130,7 +162,7 @@ def router(
 
     @routes.post("/documents/{document_id}/rollback")
     async def rollback(document_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
-        enforce_designer(request)
+        enforce_operator(request)
         if set(payload) != {"targetRevision", "expectedRevision"} or any(type(v) is not int or v < 1 for v in payload.values()):
             raise StoreError(422, "ROLLBACK_SCHEMA")
         result = store().rollback(
@@ -145,7 +177,7 @@ def router(
 
     @routes.post("/schemes/{scheme_id}/documents/default", status_code=201)
     async def default_document(scheme_id: str, request: Request) -> dict[str, Any]:
-        enforce_designer(request)
+        enforce_operator(request)
         payload = generate(manifest_for(scheme_id))
         result, doc = store().save_or_update(payload, operator=_operator_from(request), summary="default")
         await saved(result)
@@ -153,7 +185,7 @@ def router(
 
     @routes.post("/templates/import", status_code=201)
     async def import_template(request: Request) -> dict[str, Any]:
-        enforce_designer(request)
+        enforce_operator(request)
         form = await request.form(max_files=1, max_fields=0)
         upload = form.get("file")
         if not isinstance(upload, (UploadFile, StarletteUploadFile)) or not (upload.filename or "").endswith(".imui.json"):
@@ -210,6 +242,7 @@ def router(
         payload = {k: v for k, v in snapshot.items() if k in ALLOWED}
         manifest = manifest_for(payload["schemeId"])
         sanitized_doc = sanitize(payload)
+        normalize_legacy_roles(sanitized_doc)
         clean_payload(sanitized_doc)
         validate_document(sanitized_doc["a2uiDocument"], sanitized_doc["bindingSpec"], manifest)
         template = {

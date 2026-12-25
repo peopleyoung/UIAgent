@@ -480,7 +480,7 @@ function SimpleView({ props, context }: ReactA2uiComponentProps<JsonRecord>) {
               type="button"
               className="param-reset"
               disabled={!designAuthorized}
-              title={designAuthorized ? undefined : '需要 designer 或 admin 角色'}
+              title={designAuthorized ? undefined : '需要 operator 角色'}
               onClick={() => void dispatch(surface, id, 'param.reset', resetContext, onActionError)}
             >
               重置参数
@@ -492,7 +492,7 @@ function SimpleView({ props, context }: ReactA2uiComponentProps<JsonRecord>) {
             type="button"
             className="param-preview"
             disabled={!designAuthorized}
-            title={designAuthorized ? undefined : '需要 designer 或 admin 角色'}
+            title={designAuthorized ? undefined : '需要 operator 角色'}
             onClick={() => void dispatch(surface, id, 'param.preview', { drafts: buildPreviewDrafts() }, onActionError)}
           >
             试算预览
@@ -572,7 +572,7 @@ function SimpleView({ props, context }: ReactA2uiComponentProps<JsonRecord>) {
                 <button
                   type="button"
                   disabled={!designAuthorized || hasInvalidNumericDraft}
-                  title={designAuthorized ? undefined : '需要 designer 或 admin 角色'}
+                  title={designAuthorized ? undefined : '需要 operator 角色'}
                   onClick={() => {
                     if (hasInvalidNumericDraft) return
                     void dispatch(surface, id, 'param.propose', { bindingId: parameter.bindingId, value: drafts[bid] ?? parameter.value }, onActionError)

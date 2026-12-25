@@ -80,6 +80,70 @@ def test_default_document_crud_versions_pagination_rollback_and_template_roundtr
         assert restored.json()["document"]["bindingSpec"] == initial["bindingSpec"]
 
 
+def test_pre_dual_role_designer_fixture_migrates_on_import_put_export_and_rollback() -> None:
+    fixture_path = Path(__file__).parents[2] / "fixtures/pre_dual_role_designer_template.imui.json"
+    legacy_template = json.loads(fixture_path.read_text(encoding="utf-8"))
+    legacy_document = legacy_template["document"]
+    assert any(action.get("scope", {}).get("role") == "designer" for action in legacy_document["bindingSpec"]["actions"])
+    assert any(binding.get("role") == "designer" for binding in legacy_document["bindingSpec"]["paramBindings"])
+
+    with TestClient(app) as client:
+        imported_scheme = client.post(
+            "/api/v1/schemes/import",
+            files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")},
+        )
+        assert imported_scheme.status_code == 201, imported_scheme.text
+        restored = client.post(
+            "/api/v1/templates/import",
+            files={("file"): ("pre_dual_role.imui.json", fixture_path.read_bytes(), "application/json")},
+        )
+        assert restored.status_code == 201, restored.text
+        document_id = restored.json()["documentId"]
+        migrated = restored.json()["document"]["bindingSpec"]
+        assert all(action.get("scope", {}).get("role") == "operator" for action in migrated["actions"] if "role" in action.get("scope", {}))
+        assert all(binding["role"] == "operator" for binding in migrated["paramBindings"])
+
+        legacy_put = {key: value for key, value in legacy_document.items() if key not in {"documentId", "documentRevision", "revision"}}
+        legacy_put["expectedSchemeRevision"] = imported_scheme.json()["manifest"]["schemeRevision"]
+        saved = client.put(
+            f"/api/v1/documents/{document_id}",
+            headers={"If-Match": "1", "X-Operator": "upgrade-test"},
+            json=legacy_put,
+        )
+        assert saved.status_code == 200, saved.text
+        saved_doc = client.get(f"/api/v1/documents/{document_id}").json()
+        assert all(binding["role"] == "operator" for binding in saved_doc["bindingSpec"]["paramBindings"])
+
+        # Recreate the state of an upgraded database whose current and historic
+        # version payloads still contain the retired role literal.
+        old_payload = json.dumps(legacy_document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        from uiagent.documents.routes import store as document_store
+
+        with document_store().connection(immediate=True) as connection:
+            for revision in (1, 2):
+                connection.execute(
+                    "UPDATE versions SET payload = ?, bytes = ? WHERE document_id = ? AND revision = ?",
+                    (old_payload, len(old_payload.encode("utf-8")), document_id, revision),
+                )
+
+        exported = client.get(f"/api/v1/templates/{document_id}/export")
+        assert exported.status_code == 200, exported.text
+        exported_doc = json.loads(exported.content)["document"]
+        assert all(action.get("scope", {}).get("role") == "operator" for action in exported_doc["bindingSpec"]["actions"] if "role" in action.get("scope", {}))
+        assert all(binding["role"] == "operator" for binding in exported_doc["bindingSpec"]["paramBindings"])
+
+        rolled = client.post(
+            f"/api/v1/documents/{document_id}/rollback",
+            headers={"X-Operator": "upgrade-test"},
+            json={"targetRevision": 1, "expectedRevision": 2},
+        )
+        assert rolled.status_code == 200, rolled.text
+        assert rolled.json()["revision"] == 3
+        rolled_doc = client.get(f"/api/v1/documents/{document_id}").json()
+        assert all(action.get("scope", {}).get("role") == "operator" for action in rolled_doc["bindingSpec"]["actions"] if "role" in action.get("scope", {}))
+        assert all(binding["role"] == "operator" for binding in rolled_doc["bindingSpec"]["paramBindings"])
+
+
 def test_trigger_execute_engine_stop_ws_contract_and_zero_410_evictions() -> None:
     with TestClient(app) as client:
         imported = client.post("/api/v1/schemes/import", files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
@@ -115,7 +179,7 @@ def test_trigger_execute_engine_stop_ws_contract_and_zero_410_evictions() -> Non
         assert not any(ev.get("type") == "stats.updated" for ev in collected)
         frame_events = [ev for ev in collected if ev.get("type") == "frame.updated"]
         assert len(frame_events) == 9  # Exactly 1 frame.updated per station run (3 cycles x 3 stations)
-        seqs = [int(ev["frameSeq"]) for ev in frame_events]  # type: ignore[arg-type]
+        seqs = [int(str(ev["frameSeq"])) for ev in frame_events]
         assert seqs == sorted(seqs) and len(set(seqs)) == 9
         for ev in frame_events:
             dm = ev["dataModel"]

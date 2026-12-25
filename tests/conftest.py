@@ -6,6 +6,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+@pytest.fixture(autouse=True)
+def isolated_test_admin_bootstrap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give application lifespan tests an explicit, isolated administrator bootstrap."""
+    monkeypatch.setenv("UIAGENT_ADMIN_USERNAME", "test-admin")
+    monkeypatch.setenv("UIAGENT_ADMIN_PASSWORD", "test-admin-password")
+    monkeypatch.delenv("UIAGENT_ADMIN_PASSWORD_SHA256", raising=False)
+
+
 @pytest.fixture
 def legacy_authenticated_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """Opt-in fixture for legacy M1/M2 integration tests that predate M3 session/RBAC."""
@@ -16,7 +24,7 @@ def legacy_authenticated_client(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def authenticated_enter(client: TestClient) -> TestClient:
         entered = original_enter(client)
-        session = sessions.create("designer")
+        session = sessions.create("operator")
         client.cookies.set(SESSION_COOKIE, session.cookie_token)
         client._uiagent_csrf_token = session.csrf_token  # type: ignore[attr-defined]
         return entered
