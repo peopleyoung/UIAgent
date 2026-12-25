@@ -1,5 +1,6 @@
 import { componentMinSize, componentSchemas, defaultProps, type GridItemSpec, type VisionComponentName } from '../catalog/vision/schemas'
 import { VISION_CATALOG_ID } from '../a2ui/catalog'
+import { createUuid } from '../utils/uuid'
 
 export type Component = { id: string; component: string; [key: string]: unknown }
 export type GridItem = GridItemSpec
@@ -7,7 +8,7 @@ export type A2uiDocument = { version: '1.0'; createSurface: { surfaceId: string;
 export type DocumentState = { a2uiDocument: A2uiDocument; bindingSpec: Record<string, unknown>; documentRevision: number; schemeRevision: number }
 export type EditorState = { doc: DocumentState; selected: string | undefined; mode: 'design' | 'production'; undo: DocumentState[]; redo: DocumentState[]; dirty: boolean; error: string | undefined }
 
-const uuid = () => crypto.randomUUID()
+const uuid = () => createUuid()
 const copy = <T,>(value: T): T => structuredClone(value)
 
 export const documentHash = async (value: unknown) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value)))))

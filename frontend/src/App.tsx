@@ -3,6 +3,7 @@ import { RenderSurface, useProcessor, VISION_CATALOG_ID } from './a2ui/catalog'
 import { initialState, reducer, type DocumentState, type GridItem } from './editor/document'
 import { createActionBridge } from './features/action-bridge'
 import { componentSchemas, type VisionComponentName } from './catalog/vision/schemas'
+import { createUuid } from './utils/uuid'
 
 type Manifest = {
   schemeId: string
@@ -202,7 +203,7 @@ export default function App() {
       ? mergeDataModels(state.doc.a2uiDocument.createSurface.dataModel, liveData)
       : structuredClone(state.doc.a2uiDocument.createSurface.dataModel)
 
-    const nextSurfaceId = crypto.randomUUID()
+    const nextSurfaceId = createUuid()
     const nextMessage = {
       version: '1.0' as const,
       createSurface: {
@@ -314,7 +315,7 @@ export default function App() {
       socket.send(JSON.stringify({
         type: 'subscribe',
         topics: ['engine', 'frames', 'queues', 'statistics', 'communication', 'documents'],
-        clientId: crypto.randomUUID(),
+        clientId: createUuid(),
       }))
     })
     socket.addEventListener('message', (event) => {
@@ -563,7 +564,7 @@ export default function App() {
 
   const clearStatistics = async () => {
     if (!schemeId || !window.confirm('确认清零统计？')) return
-    const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/stats/clear`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ expectedStatsEpoch: statsEpoch }) })
+    const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/stats/clear`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': createUuid() }, body: JSON.stringify({ expectedStatsEpoch: statsEpoch }) })
     if (response.ok) { const result = await response.json() as { newEpoch?: number }; if (typeof result.newEpoch === 'number') setStatsEpoch(result.newEpoch); setStatus('统计已清零') } else setStatus('统计清零失败')
   }
 

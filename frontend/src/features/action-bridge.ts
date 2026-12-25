@@ -1,6 +1,7 @@
 import type { DocumentState } from '../editor/document'
 import type { JsonRecord, UiAction } from '../a2ui/catalog'
 import { componentId } from '../catalog/vision/schemas'
+import { createUuid } from '../utils/uuid'
 
 export type ActionContext = {
   schemeId: string
@@ -62,7 +63,7 @@ export function createActionBridge(getDocument: () => DocumentState, context: Ac
       if (variant !== 'ok' && variant !== 'ng') throw new Error('Unsupported simulation sample variant')
       const response = await fetcher(`/api/v1/schemes/${encodeURIComponent(context.schemeId)}/triggers/${encodeURIComponent(triggerId)}/execute`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID(), ...(context.csrfToken ? { 'X-CSRF-Token': context.csrfToken } : {}) },
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': createUuid(), ...(context.csrfToken ? { 'X-CSRF-Token': context.csrfToken } : {}) },
         credentials: 'same-origin',
         body: JSON.stringify({ variant }),
       })
@@ -77,7 +78,7 @@ export function createActionBridge(getDocument: () => DocumentState, context: Ac
       if (!context.confirm(name === 'stats.clear' ? '确认清零统计？' : '确认停止引擎？')) return
       const response = await fetcher(`/api/v1/schemes/${encodeURIComponent(context.schemeId)}/${name === 'stats.clear' ? 'stats/clear' : 'engine/stop'}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID(), ...(context.csrfToken ? { 'X-CSRF-Token': context.csrfToken } : {}) },
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': createUuid(), ...(context.csrfToken ? { 'X-CSRF-Token': context.csrfToken } : {}) },
         credentials: 'same-origin',
         body: JSON.stringify(name === 'stats.clear' ? { expectedStatsEpoch: context.getStatsEpoch?.() ?? 0 } : { scope: 'all' }),
       })
