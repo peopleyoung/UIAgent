@@ -26,6 +26,8 @@ type ApiDocument = {
 }
 type SavedDocumentSummary = { documentId: string; name: string; revision: number }
 type VersionItem = { revision: number; createdAt?: string; operator?: string; summary?: string }
+type AgentMessage = { role: 'user' | 'assistant'; content: string }
+type SessionInfo = { sessionId: string; csrfToken: string; expiresAt: string; role: 'operator' | 'designer' | 'admin' }
 
 const STORAGE_KEY = 'uiagent.workspace.v1'
 
@@ -106,29 +108,79 @@ export default function App() {
   const [history, setHistory] = useState<VersionItem[]>([])
   const [busy, setBusy] = useState(false)
   const [sampleVariant, setSampleVariant] = useState<'ok' | 'ng'>('ok')
+  const [session, setSession] = useState<SessionInfo | undefined>()
+  const [agentMessage, setAgentMessage] = useState('')
+  const [agentMode, setAgentMode] = useState<'generate' | 'patch'>('generate')
+  const [agentHistory, setAgentHistory] = useState<AgentMessage[]>([])
+  const [agentMeta, setAgentMeta] = useState<{ generationId?: string; repairRounds?: number; generator?: string; validation?: string }>({})
+  const [gatewayForm, setGatewayForm] = useState({ baseUrl: '', model: '', apiKey: '', allowedHosts: '' })
+  const [gatewayStatus, setGatewayStatus] = useState<{ configured: boolean; source?: string; baseUrlDisplay?: string; model?: string }>({ configured: false })
+  const [parameterRevision, setParameterRevision] = useState(1)
+  const [statsEpoch, setStatsEpoch] = useState(0)
+  const [previewFrame, setPreviewFrame] = useState<{ runId: string; frameId: string; okNg?: boolean; regionCount?: number } | undefined>()
+  const [loginForm, setLoginForm] = useState({ username: '', password: '', role: 'operator' as SessionInfo['role'] })
+  const [retryId, setRetryId] = useState('')
+  const [runtimeSettingsSummary, setRuntimeSettingsSummary] = useState('')
 
   const stateRef = useRef(state)
+  const processorHolder = useRef<ReturnType<typeof useProcessor> | null>(null)
   const activeSurfaceIdRef = useRef('')
   const activeSurfaceEpochRef = useRef(-1)
   const lastDocIdRef = useRef('')
+  const agentRequestSequence = useRef(0)
   const frameSequences = useRef(new Map<string, number>())
   stateRef.current = state
+
+  useEffect(() => {
+    let cancelled = false
+    void fetch('/api/v1/session', { credentials: 'same-origin' }).then(async (response) => {
+      if (!response.ok) return
+      const value = await response.json() as SessionInfo
+      if (!cancelled) setSession(value)
+    }).catch(() => undefined)
+    return () => { cancelled = true }
+  }, [])
+
+  const apiFetch = useCallback((input: RequestInfo | URL, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers)
+    if (session?.csrfToken && (init.method ?? 'GET').toUpperCase() !== 'GET') headers.set('X-CSRF-Token', session.csrfToken)
+    return fetch(input, { ...init, headers, credentials: 'same-origin' })
+  }, [session?.csrfToken])
 
   const handleActionError = useCallback((error: unknown) => {
     setStatus(error instanceof Error ? error.message : '操作执行失败')
   }, [])
 
+  const canDesign = session?.role === 'designer' || session?.role === 'admin'
+
   const bridge = useCallback(
     createActionBridge(() => stateRef.current.doc, {
       schemeId,
-      role: state.mode === 'design' ? 'designer' : 'operator',
+      role: session?.role ?? 'operator',
       confirm: (message) => window.confirm(message),
       getActiveSurfaceId: () => activeSurfaceIdRef.current,
       getVariant: () => sampleVariant,
+      csrfToken: session?.csrfToken,
+      getSchemeRevision: () => stateRef.current.doc.schemeRevision,
+      getParameterRevision: () => parameterRevision,
+      getStatsEpoch: () => statsEpoch,
+      setParameterRevision,
+      getSessionId: () => session?.sessionId ?? '',
+      getLiveDataModel: () => {
+        const sid = activeSurfaceIdRef.current
+        const raw = sid ? processorHolder.current?.getSurface(sid)?.dataModel.get('/') : undefined
+        return isPlainObject(raw) ? raw : undefined
+      },
+      onPreviewAccepted: (runId) => setPreviewFrame((current) => (current && current.runId === runId && current.frameId ? current : { runId, frameId: '' })),
+      onParameterAccepted: (bindingId, value) => {
+        const surfaceId = activeSurfaceIdRef.current
+        if (surfaceId) processorHolder.current?.processMessages({ version: '1.0', updateDataModel: { surfaceId, path: `/parameters/${bindingId}`, value } })
+      },
     }),
-    [schemeId, state.mode, sampleVariant],
+    [schemeId, state.mode, sampleVariant, session?.csrfToken, session?.sessionId, session?.role, parameterRevision, statsEpoch],
   )
   const processor = useProcessor(bridge, handleActionError)
+  processorHolder.current = processor
 
   const surface = state.doc.a2uiDocument.createSurface
   const root = surface.components.find((component) => component.id === 'root')
@@ -195,7 +247,7 @@ export default function App() {
 
   const refreshSavedDocuments = useCallback(async (targetSchemeId: string) => {
     try {
-      const response = await fetch(`/api/v1/documents?schemeId=${encodeURIComponent(targetSchemeId)}`)
+      const response = await fetch(`/api/v1/documents?schemeId=${encodeURIComponent(targetSchemeId)}`, { credentials: 'same-origin' })
       if (!response.ok) return [] as SavedDocumentSummary[]
       const data = await response.json() as { items?: SavedDocumentSummary[] }
       const list = Array.isArray(data.items) ? data.items : []
@@ -214,13 +266,13 @@ export default function App() {
         const persisted = readPersistedSelection()
         let sid = persisted.schemeId
         if (!sid) {
-          const listRes = await fetch('/api/v1/schemes')
+          const listRes = await fetch('/api/v1/schemes', { credentials: 'same-origin' })
           if (!listRes?.ok) return
           const listData = await listRes.json() as { schemes?: { schemeId: string }[] }
           sid = listData.schemes?.[0]?.schemeId ?? ''
         }
         if (!sid || cancelled) return
-        const manifestRes = await fetch(`/api/v1/schemes/${encodeURIComponent(sid)}/manifest`)
+        const manifestRes = await fetch(`/api/v1/schemes/${encodeURIComponent(sid)}/manifest`, { credentials: 'same-origin' })
         if (!manifestRes?.ok || cancelled) return
         const loadedManifest = await manifestRes.json() as Manifest
         if (!loadedManifest?.schemeId || cancelled) return
@@ -232,7 +284,7 @@ export default function App() {
           ? persisted.documentId
           : docs[0]?.documentId
         if (targetDocId) {
-          const docRes = await fetch(`/api/v1/documents/${encodeURIComponent(targetDocId)}`)
+          const docRes = await fetch(`/api/v1/documents/${encodeURIComponent(targetDocId)}`, { credentials: 'same-origin' })
           if (docRes?.ok && !cancelled) {
             const loadedDoc = await docRes.json() as ApiDocument
             if (loadedDoc?.a2uiDocument && loadedDoc?.bindingSpec) {
@@ -255,7 +307,7 @@ export default function App() {
 
   // H2: Decouple WS lifecycle from surfaceId; perform granular DataModel updates.
   useEffect(() => {
-    if (!schemeId) return
+    if (!schemeId || !session?.sessionId) return
     frameSequences.current.clear()
     const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/v1/schemes/${encodeURIComponent(schemeId)}`)
     socket.addEventListener('open', () => {
@@ -268,6 +320,19 @@ export default function App() {
     socket.addEventListener('message', (event) => {
       try {
         const message = JSON.parse(String(event.data)) as Record<string, unknown>
+        if (message.preview === true) {
+          if (message.previewSessionId === session.sessionId && message.type === 'frame.updated' && typeof message.frameId === 'string' && typeof message.runId === 'string') {
+            const model = isPlainObject(message.dataModel) ? message.dataModel : undefined
+            setPreviewFrame({
+              runId: message.runId,
+              frameId: message.frameId,
+              okNg: typeof model?.okNg === 'boolean' ? model.okNg : undefined,
+              regionCount: typeof model?.regionCount === 'number' ? model.regionCount : undefined,
+            })
+          }
+          return
+        }
+        if (typeof message.statsEpoch === 'number') setStatsEpoch(message.statsEpoch)
         const sid = activeSurfaceIdRef.current
         if (!sid || activeSurfaceEpochRef.current !== schemeEpoch || !processor.getSurface(sid)) return
 
@@ -335,7 +400,7 @@ export default function App() {
     })
     socket.addEventListener('close', () => setStatus((current) => current.startsWith('实时') ? '实时连接已关闭' : current))
     return () => socket.close(1000, 'scheme changed or unmounted')
-  }, [processor, schemeEpoch, schemeId])
+  }, [processor, schemeEpoch, schemeId, session?.sessionId])
 
   // H5: Guard keyboard shortcuts with busy; decouple Ctrl+Z/Y from state.selected.
   useEffect(() => {
@@ -370,10 +435,11 @@ export default function App() {
   }, [busy, state.mode, state.selected])
 
   const openDefault = async () => {
+    if (!canDesign) { setStatus('当前角色无权生成默认页面，请登录 designer 或 admin'); return }
     if (!schemeId) { setStatus('请先导入 .improject 方案'); return }
     setBusy(true)
     try {
-      const response = await fetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/documents/default`, { method: 'POST' })
+      const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/documents/default`, { method: 'POST' })
       const result = await response.json() as ApiDocument & { document?: ApiDocument; error?: { message?: string } }
       if (!response.ok || !result.document) throw new Error(result.error?.message ?? '默认文档生成失败')
       setDocument(result.document, manifest?.schemeRevision ?? 1)
@@ -384,11 +450,140 @@ export default function App() {
     } catch (error) { setStatus(error instanceof Error ? error.message : '请求失败') } finally { setBusy(false) }
   }
 
+  const sendAgentMessage = async () => {
+    if (!canDesign) { setStatus('当前角色无权执行 UIAgent 对话生成'); return }
+    if (!schemeId || !agentMessage.trim()) return
+    const message = agentMessage.trim()
+    const requestSequence = ++agentRequestSequence.current
+    const expectedDocumentRevision = stateRef.current.doc.documentRevision
+    setAgentMessage('')
+    setBusy(true)
+    setAgentHistory((items) => [...items, { role: 'user', content: message }])
+    try {
+      const response = await apiFetch('/api/v1/agent/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ schemeId, conversationId: state.doc.documentRevision ? state.doc.bindingSpec.documentId : undefined, message, messages: agentHistory.slice(-20), documentRevision: state.doc.documentRevision, mode: agentMode }),
+      })
+      const result = await response.json() as { generationId?: string; conversationId?: string; documentRevision?: number; messages?: AgentMessage[]; repairRounds?: number; generator?: string; validation?: { valid?: boolean }; explanation?: string; error?: { message?: string } }
+      if (!response.ok) throw new Error(result.error?.message ?? 'UIAgent 对话失败')
+      if (requestSequence !== agentRequestSequence.current || stateRef.current.doc.documentRevision !== expectedDocumentRevision) return
+      let loadedDocument: ApiDocument | undefined
+      if (result.conversationId) {
+        const documentResponse = await apiFetch(`/api/v1/documents/${encodeURIComponent(result.conversationId)}`)
+        if (documentResponse.ok) loadedDocument = await documentResponse.json() as ApiDocument
+      }
+      if (requestSequence !== agentRequestSequence.current || stateRef.current.doc.documentRevision !== expectedDocumentRevision) return
+      if (loadedDocument) setDocument(loadedDocument, manifest?.schemeRevision ?? 1)
+      setAgentMeta({ generationId: result.generationId, repairRounds: result.repairRounds, generator: result.generator, validation: result.validation?.valid ? '四道校验通过' : '校验失败' })
+      setAgentHistory((items) => [...items, { role: 'assistant', content: result.explanation ?? result.messages?.at(-1)?.content ?? '页面已更新' }])
+    } catch (error) {
+      if (requestSequence !== agentRequestSequence.current) return
+      setStatus(error instanceof Error ? error.message : 'UIAgent 对话失败')
+      setAgentHistory((items) => [...items, { role: 'assistant', content: error instanceof Error ? error.message : '生成失败，旧文档保持不变' }])
+    } finally { if (requestSequence === agentRequestSequence.current) setBusy(false) }
+  }
+
+  const loadGatewayStatus = useCallback(async () => {
+    if (session?.role !== 'admin') return
+    const response = await apiFetch('/api/v1/agent/gateway/status')
+    if (response.ok) setGatewayStatus(await response.json() as typeof gatewayStatus)
+  }, [apiFetch, session?.role])
+
+  useEffect(() => { void loadGatewayStatus() }, [loadGatewayStatus])
+
+  const saveGateway = async () => {
+    setBusy(true)
+    try {
+      const response = await apiFetch('/api/v1/agent/gateway', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: gatewayForm.baseUrl, model: gatewayForm.model, apiKey: gatewayForm.apiKey, allowedHosts: gatewayForm.allowedHosts.split(',').map((item) => item.trim()).filter(Boolean) }) })
+      const result = await response.json() as typeof gatewayStatus & { error?: { code?: string; message?: string } }
+      if (!response.ok) { setStatus(result.error?.message ?? `网关配置失败 (${result.error?.code ?? response.status})`); return }
+      setGatewayForm((value) => ({ ...value, apiKey: '' }))
+      setGatewayStatus(result)
+      setStatus('网关热配置已保存，API Key 已清空')
+    } catch (error) { setStatus(error instanceof Error ? error.message : '网关配置失败') } finally { setBusy(false) }
+  }
+
+  const testGateway = async () => {
+    setBusy(true)
+    try {
+      const response = await apiFetch('/api/v1/agent/gateway/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...gatewayForm, allowedHosts: gatewayForm.allowedHosts.split(',').map((item) => item.trim()).filter(Boolean) }) })
+      const result = await response.json() as { reachable?: boolean; errorCode?: string; latencyMs?: number; error?: { code?: string; message?: string } }
+      if (response.ok && result.reachable) {
+        setStatus(`网关连通 · ${result.latencyMs}ms`)
+      } else if (response.status === 403) {
+        setStatus(`网关目标被拒绝 (403 · ${result.error?.code ?? result.errorCode ?? 'FORBIDDEN'})`)
+      } else {
+        setStatus(`网关不可达 · ${result.error?.code ?? result.errorCode ?? response.status}`)
+      }
+    } catch (error) { setStatus(error instanceof Error ? error.message : '网关连通性检测失败') } finally { setBusy(false) }
+  }
+
+  const retryCommunication = async () => {
+    if (!schemeId || !retryId.trim()) return
+    const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/communication/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ retryId: retryId.trim() }),
+    })
+    const result = await response.json() as { error?: { message?: string } }
+    setStatus(response.ok ? `通信报文已重发 · ${retryId.trim()}` : result.error?.message ?? '通信重发失败')
+  }
+
+  const loadRuntimeSettings = async () => {
+    if (!schemeId) return
+    const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/settings`)
+    if (!response.ok) { setStatus('运行设置加载失败'); return }
+    const result = await response.json() as { schemeRevision?: number; tcpOverride?: { host?: string; port?: number } | null }
+    const tcp = result.tcpOverride ? `${result.tcpOverride.host ?? ''}:${result.tcpOverride.port ?? ''}` : '未覆盖'
+    setRuntimeSettingsSummary(`v${result.schemeRevision ?? 1} · TCP ${tcp}`)
+  }
+
+  const login = async () => {
+    const response = await fetch('/api/v1/session/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(loginForm) })
+    const result = await response.json() as SessionInfo & { error?: { message?: string } }
+    if (response.ok) { setSession(result); setLoginForm((value) => ({ ...value, password: '' })); setStatus(`已切换角色 · ${result.role}`) }
+    else setStatus(result.error?.message ?? '登录失败')
+  }
+
+  const clearGateway = async () => {
+    setBusy(true)
+    try {
+      const response = await apiFetch('/api/v1/agent/gateway', { method: 'DELETE' })
+      if (response.status === 204 || response.ok) {
+        await response.text()
+        setGatewayStatus({ configured: false })
+        setStatus('网关热配置已清除')
+        return
+      }
+      const err = await response.json().catch(() => ({})) as { error?: { message?: string } }
+      setStatus(err.error?.message ?? `清除网关配置失败 (${response.status})`)
+    } catch (error) { setStatus(error instanceof Error ? error.message : '清除网关配置失败') } finally { setBusy(false) }
+  }
+
+  const clearStatistics = async () => {
+    if (!schemeId || !window.confirm('确认清零统计？')) return
+    const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/stats/clear`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ expectedStatsEpoch: statsEpoch }) })
+    if (response.ok) { const result = await response.json() as { newEpoch?: number }; if (typeof result.newEpoch === 'number') setStatsEpoch(result.newEpoch); setStatus('统计已清零') } else setStatus('统计清零失败')
+  }
+
+  const exportScheme = async () => {
+    if (!schemeId) return
+    const response = await apiFetch(`/api/v1/schemes/${encodeURIComponent(schemeId)}/export?format=improject`)
+    if (!response.ok) { setStatus('方案导出失败'); return }
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(await response.blob())
+    link.download = `${schemeId}.improject`
+    link.click()
+    URL.revokeObjectURL(link.href)
+    setStatus('已导出 .improject')
+  }
+
   const openSavedDocument = async (documentId: string) => {
     if (!documentId || !schemeId) return
     setBusy(true)
     try {
-      const response = await fetch(`/api/v1/documents/${encodeURIComponent(documentId)}`)
+      const response = await apiFetch(`/api/v1/documents/${encodeURIComponent(documentId)}`)
       const loaded = await response.json() as ApiDocument & { error?: { message?: string } }
       if (!response.ok || !loaded.a2uiDocument) throw new Error(loaded.error?.message ?? '文档加载失败')
       setDocument(loaded, manifest?.schemeRevision ?? 1)
@@ -398,8 +593,9 @@ export default function App() {
   }
 
   const importScheme = async (file: File) => {
+    if (!canDesign) { setStatus('当前角色无权导入方案，请登录 designer 或 admin'); return }
     const form = new FormData(); form.set('file', file)
-    const response = await fetch('/api/v1/schemes/import', { method: 'POST', body: form })
+    const response = await apiFetch('/api/v1/schemes/import', { method: 'POST', body: form })
     const result = await response.json() as { schemeId?: string; manifest?: Manifest; error?: { message?: string } }
     if (!response.ok || !result.schemeId || !result.manifest) throw new Error(result.error?.message ?? '方案导入失败')
     setSchemeEpoch((current) => current + 1)
@@ -411,6 +607,7 @@ export default function App() {
   }
 
   const saveDocument = async () => {
+    if (!canDesign) { setStatus('当前角色无权保存设计文档，请登录 designer 或 admin'); return }
     if (!schemeId) { setStatus('导入方案后才能保存设计文档'); return }
     setBusy(true)
     try {
@@ -424,8 +621,8 @@ export default function App() {
       }
       const endpoint = `/api/v1/documents/${encodeURIComponent(docId)}`
       const response = state.doc.documentRevision
-        ? await fetch(endpoint, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'If-Match': String(state.doc.documentRevision) }, body: JSON.stringify(payload) })
-        : await fetch('/api/v1/documents', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        ? await apiFetch(endpoint, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'If-Match': String(state.doc.documentRevision) }, body: JSON.stringify(payload) })
+        : await apiFetch('/api/v1/documents', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
       const result = await response.json() as { revision?: number; error?: { message?: string } }
       if (!response.ok || !result.revision) throw new Error(result.error?.message ?? '保存失败')
       dispatch({ type: 'saved', revision: result.revision })
@@ -437,19 +634,21 @@ export default function App() {
 
   const showVersions = async () => {
     if (!state.doc.documentRevision) { setStatus('请先保存文档'); return }
-    const result = await fetch(`/api/v1/documents/${encodeURIComponent(String(state.doc.bindingSpec.documentId))}/versions`).then((r) => r.json()) as { items?: VersionItem[] }
+    const result = await apiFetch(`/api/v1/documents/${encodeURIComponent(String(state.doc.bindingSpec.documentId))}/versions`).then((r) => r.json()) as { items?: VersionItem[] }
     setHistory(result.items ?? [])
   }
 
   const rollback = async (revision: number) => {
+    if (!canDesign) { setStatus('当前角色无权回滚版本，请登录 designer 或 admin'); return }
     const docId = String(state.doc.bindingSpec.documentId)
-    const result = await fetch(`/api/v1/documents/${encodeURIComponent(docId)}/rollback`, {
+    const response = await apiFetch(`/api/v1/documents/${encodeURIComponent(docId)}/rollback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ targetRevision: revision, expectedRevision: state.doc.documentRevision }),
-    }).then((r) => r.json()) as { revision?: number; error?: { message?: string } }
-    if (result.revision) {
-      const loaded = await fetch(`/api/v1/documents/${encodeURIComponent(docId)}`).then((r) => r.json()) as ApiDocument
+    })
+    const result = await response.json() as { revision?: number; error?: { message?: string } }
+    if (response.ok && result.revision) {
+      const loaded = await apiFetch(`/api/v1/documents/${encodeURIComponent(docId)}`).then((r) => r.json()) as ApiDocument
       setDocument({ ...loaded, documentRevision: result.revision }, manifest?.schemeRevision ?? 1)
       persistWorkspaceSelection(schemeId, docId)
       await refreshSavedDocuments(schemeId)
@@ -462,7 +661,7 @@ export default function App() {
 
   const exportTemplate = async () => {
     if (!state.doc.documentRevision) { setStatus('请先保存文档'); return }
-    const response = await fetch(`/api/v1/templates/${encodeURIComponent(String(state.doc.bindingSpec.documentId))}/export`)
+    const response = await apiFetch(`/api/v1/templates/${encodeURIComponent(String(state.doc.bindingSpec.documentId))}/export`)
     if (!response.ok) { setStatus('模板导出失败'); return }
     const blob = await response.blob()
     const link = document.createElement('a')
@@ -473,8 +672,9 @@ export default function App() {
   }
 
   const importTemplate = async (file: File) => {
+    if (!canDesign) { setStatus('当前角色无权导入模板，请登录 designer 或 admin'); return }
     const form = new FormData(); form.set('file', file)
-    const response = await fetch('/api/v1/templates/import', { method: 'POST', body: form })
+    const response = await apiFetch('/api/v1/templates/import', { method: 'POST', body: form })
     const result = await response.json() as { document?: ApiDocument; error?: { message?: string } }
     if (!response.ok || !result.document) throw new Error(result.error?.message ?? '模板导入失败')
     setDocument(result.document, manifest?.schemeRevision ?? 1)
@@ -501,7 +701,7 @@ export default function App() {
     <main className={`workspace ${state.mode}`}>
       <header className="topbar">
         <a className="brand" href="#home"><span className="brand-mark">UI</span><span><strong>UIAgent</strong><small>工业视觉编排工作台</small></span></a>
-        <div className="top-status"><i className={manifest ? 'online' : ''} /><span>{manifest ? `${manifest.flows.length} 个 Flow 已载入` : '引擎未连接'}</span><span className="status-divider" />{status}</div>
+        <div className="top-status"><i className={manifest ? 'online' : ''} /><span>{manifest ? `${manifest.flows.length} 个 Flow 已载入` : '引擎未连接'}</span><span className="status-divider" />{status}{session ? <span className="session-role">角色 · {session.role}</span> : null}</div>
         <div className="toolbar">
           <label className="sample-picker">仿真样本
             <select aria-label="仿真样本" value={sampleVariant} onChange={(event) => setSampleVariant(event.target.value === 'ng' ? 'ng' : 'ok')}>
@@ -513,17 +713,21 @@ export default function App() {
             <>
               <button type="button" className="drawer-toggle" onClick={() => setLeftOpen((v) => !v)} aria-label="切换方案浏览器">{leftOpen ? '收起左栏' : '方案栏'}</button>
               <button type="button" className="drawer-toggle" onClick={() => setRightOpen((v) => !v)} aria-label="切换属性面板">{rightOpen ? '收起右栏' : '属性栏'}</button>
+              <label className="toolbar-button" title={canDesign ? undefined : '需要 designer 或 admin 角色'}>导入方案<input type="file" accept=".improject,application/json" disabled={!canDesign || busy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void importScheme(file).catch((error: unknown) => setStatus(error instanceof Error ? error.message : '方案导入失败')) }} /></label>
+              <button onClick={() => void openDefault()} disabled={busy || !schemeId || !canDesign} title={canDesign ? undefined : '需要 designer 或 admin 角色'}>加载默认页面</button>
+              <button onClick={() => dispatch({ type: 'undo' })} disabled={!state.undo.length || busy} title="撤销 Ctrl+Z">撤销</button>
+              <button onClick={() => dispatch({ type: 'redo' })} disabled={!state.redo.length || busy} title="重做 Ctrl+Shift+Z">重做</button>
+              <button className="primary" onClick={() => void saveDocument()} disabled={busy || !schemeId || !canDesign} title={canDesign ? undefined : '需要 designer 或 admin 角色'}>保存设计</button>
+              <button onClick={() => void showVersions()} disabled={busy}>版本</button>
+              <button onClick={() => void exportTemplate()} disabled={busy}>导出</button>
+              <button onClick={() => void exportScheme()} disabled={busy || !schemeId}>导出 .improject</button>
+              <button onClick={() => void clearStatistics()} disabled={busy || !schemeId}>清零统计</button>
+              <details className="role-switch"><summary>通信 / 设置</summary><input aria-label="重试报文 ID" placeholder="retryId" value={retryId} onChange={(event) => setRetryId(event.target.value)} /><button type="button" disabled={!schemeId || !retryId.trim()} onClick={() => void retryCommunication()}>重发报文</button><button type="button" disabled={!schemeId} onClick={() => void loadRuntimeSettings()}>查看运行设置</button>{runtimeSettingsSummary ? <small>{runtimeSettingsSummary}</small> : null}</details>
+              <label className="toolbar-button" title={canDesign ? undefined : '需要 designer 或 admin 角色'}>导入模板<input type="file" accept=".imui.json,application/json" disabled={!canDesign || busy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void importTemplate(file).catch((error: unknown) => setStatus(error instanceof Error ? error.message : '导入失败')) }} /></label>
             </>
           ) : null}
-          <label className="toolbar-button">导入方案<input type="file" accept=".improject,application/json" onChange={(event) => { const file = event.target.files?.[0]; if (file) void importScheme(file).catch((error: unknown) => setStatus(error instanceof Error ? error.message : '方案导入失败')) }} /></label>
-          <button onClick={() => void openDefault()} disabled={busy || !schemeId}>加载默认页面</button>
-          <button onClick={() => dispatch({ type: 'undo' })} disabled={!state.undo.length || busy} title="撤销 Ctrl+Z">撤销</button>
-          <button onClick={() => dispatch({ type: 'redo' })} disabled={!state.redo.length || busy} title="重做 Ctrl+Shift+Z">重做</button>
-          <button className="primary" onClick={() => void saveDocument()} disabled={busy || !schemeId}>保存设计</button>
-          <button onClick={() => void showVersions()} disabled={busy}>版本</button>
-          <button onClick={() => void exportTemplate()} disabled={busy}>导出</button>
-          <label className="toolbar-button">导入模板<input type="file" accept=".imui.json,application/json" onChange={(event) => { const file = event.target.files?.[0]; if (file) void importTemplate(file).catch((error: unknown) => setStatus(error instanceof Error ? error.message : '导入失败')) }} /></label>
           <button className="mode-switch" onClick={() => dispatch({ type: 'mode' })}>{state.mode === 'design' ? '进入产线模式' : '返回设计模式'}</button>
+          {state.mode === 'design' ? <details className="role-switch"><summary>登录 / 切换角色</summary><input aria-label="用户名" value={loginForm.username} onChange={(event) => setLoginForm((value) => ({ ...value, username: event.target.value }))} /><input aria-label="密码" type="password" value={loginForm.password} onChange={(event) => setLoginForm((value) => ({ ...value, password: event.target.value }))} /><select aria-label="登录角色" value={loginForm.role} onChange={(event) => setLoginForm((value) => ({ ...value, role: event.target.value as SessionInfo['role'] }))}><option value="operator">operator</option><option value="designer">designer</option><option value="admin">admin</option></select><button onClick={() => void login()}>登录</button></details> : null}
         </div>
       </header>
       <div className="shell">
@@ -566,6 +770,8 @@ export default function App() {
             <div><span className="canvas-kicker">{state.mode === 'design' ? 'DESIGN SURFACE' : 'PRODUCTION HMI'}</span><h1>{state.mode === 'design' ? '视觉监控工作台' : '产线实时监控'}</h1></div>
             <div className="canvas-meta"><span className={manifest ? 'connected' : ''}><i />{manifest ? '引擎已连接' : '演示数据'}</span><span><i className="synthetic-dot" />合成来源常驻标记</span><span>文档 v{state.doc.documentRevision || '未保存'}</span>{state.dirty ? <b className="dirty">未保存修改</b> : <b className="saved">已保存</b>}</div>
           </div>
+          {state.mode === 'design' && session && !canDesign ? <div className="edit-error" role="status">当前角色 {session.role} 仅可查看与产线触发，请登录 designer 或 admin 后执行方案导入、文档保存、对话生成与参数调整。</div> : null}
+          {state.mode === 'design' && previewFrame ? <section className="preview-result" aria-label="试算预览"><div><strong>独立试算预览</strong><code>{previewFrame.runId.slice(0, 12)}</code>{previewFrame.okNg !== undefined ? <span>{previewFrame.okNg ? 'OK' : 'NG'}</span> : null}{previewFrame.regionCount !== undefined ? <span>区域 {previewFrame.regionCount}</span> : null}<button type="button" onClick={() => setPreviewFrame(undefined)}>关闭</button></div>{previewFrame.frameId ? <img src={`/api/v1/frames/${encodeURIComponent(previewFrame.frameId)}`} alt="隔离预览帧" /> : <small>预览执行中，生产画面与统计保持不变</small>}</section> : null}
           {processorError ? <div className="render-error" role="alert">A2UI：{processorError}</div> : null}
           <div className={`render-canvas ${state.mode === 'production' ? 'pure' : ''}`}>
             {surfaceModel ? (
@@ -578,6 +784,7 @@ export default function App() {
                 onResize={(id, dw, dh) => dispatch({ type: 'resize', id, dw, dh })}
                 onActionError={handleActionError}
                 editable={state.mode === 'design'}
+                designAuthorized={canDesign}
               />
             ) : null}
             {state.mode === 'design' && !manifest ? <div className="demo-banner"><span>演示画布</span>导入方案后可连接真实引擎，或加载规则生成的三工位页面。</div> : null}
@@ -619,7 +826,16 @@ export default function App() {
                 )}
               </div>
             ) : (
-              <div className="agent-placeholder"><div className="agent-orb">✳</div><h3>UIAgent 对话生成</h3><p>自然语言生成和修补将在 M3 接入内网模型网关。当前可使用本地规则生成器重建三工位监控页面。</p><button className="primary wide" disabled={!schemeId || busy} onClick={() => void openDefault()}>运行本地规则生成器</button><small>不访问外部模型或第三方 CDN</small></div>
+              <div className="agent-panel">
+                <div className="agent-placeholder"><div className="agent-orb">✳</div><h3>UIAgent 多轮对话</h3><p>描述页面需求，生成完整页面或对当前文档做受限增量修改。</p></div>
+                <div className="agent-mode-row"><label><input type="radio" name="agent-mode" checked={agentMode === 'generate'} onChange={() => setAgentMode('generate')} />生成页面</label><label><input type="radio" name="agent-mode" checked={agentMode === 'patch'} onChange={() => setAgentMode('patch')} />增量微调</label></div>
+                <div className="agent-history" aria-live="polite">{agentHistory.map((item, index) => <div className={`agent-message ${item.role}`} key={`${item.role}-${index}`}><b>{item.role === 'user' ? '你' : 'UIAgent'}</b><span>{item.content}</span></div>)}</div>
+                <textarea aria-label="UIAgent 自然语言需求" value={agentMessage} onChange={(event) => setAgentMessage(event.target.value)} placeholder="例如：把三个工位图像放到顶部，并增加合格率指标" rows={4} />
+                <button type="button" className="primary wide" disabled={!schemeId || busy || !agentMessage.trim() || !canDesign} title={canDesign ? undefined : '需要 designer 或 admin 角色'} onClick={() => void sendAgentMessage()}>发送并生成</button>
+                {agentMeta.generationId ? <div className="agent-meta"><span>generationId <code>{agentMeta.generationId.slice(0, 12)}</code></span><span>修复轮次 {agentMeta.repairRounds ?? 0}</span><span>{agentMeta.generator === 'rules' ? '本机规则回退' : '内网模型'}</span><span>{agentMeta.validation}</span></div> : null}
+                {session?.role === 'admin' ? <section className="gateway-panel"><h3>内网网关配置</h3><label>Base URL<input value={gatewayForm.baseUrl} onChange={(event) => setGatewayForm((value) => ({ ...value, baseUrl: event.target.value }))} placeholder="https://llm.intranet.example" /></label><label>模型<input value={gatewayForm.model} onChange={(event) => setGatewayForm((value) => ({ ...value, model: event.target.value }))} /></label><label>API Key<input type="password" value={gatewayForm.apiKey} onChange={(event) => setGatewayForm((value) => ({ ...value, apiKey: event.target.value }))} autoComplete="off" /></label><label>允许主机 / CIDR<input value={gatewayForm.allowedHosts} onChange={(event) => setGatewayForm((value) => ({ ...value, allowedHosts: event.target.value }))} /></label><div className="gateway-actions"><button type="button" disabled={busy} onClick={() => void testGateway()}>测试连通性</button><button type="button" disabled={busy} onClick={() => void saveGateway()}>保存热配置</button><button type="button" disabled={busy} onClick={() => void clearGateway()}>清除配置</button></div><small>{gatewayStatus.configured ? `已配置 · ${gatewayStatus.source ?? 'memory'} · ${gatewayStatus.baseUrlDisplay ?? ''} · ${gatewayStatus.model ?? ''}` : '未配置，使用规则生成器'}</small></section> : null}
+                <small>API Key 仅在当前进程内存中使用，保存后输入框会清空。</small>
+              </div>
             )}
             <div className="right-footer"><span>Catalog</span><code>{VISION_CATALOG_ID.split('/').at(-2)}/v1</code><span>A2UI</span><code>1.0</code></div>
           </aside>
@@ -637,7 +853,7 @@ export default function App() {
                   {version.summary ? ` · ${version.summary}` : ''}
                   {version.operator ? ` (${version.operator})` : ''}
                 </span>
-                {version.revision === state.doc.documentRevision ? <b>当前版本</b> : <button onClick={() => void rollback(version.revision)}>回滚到此版本</button>}
+                {version.revision === state.doc.documentRevision ? <b>当前版本</b> : <button type="button" disabled={busy || !canDesign} title={canDesign ? undefined : '需要 designer 或 admin 角色'} onClick={() => void rollback(version.revision)}>回滚到此版本</button>}
               </div>
             ))}
           </section>

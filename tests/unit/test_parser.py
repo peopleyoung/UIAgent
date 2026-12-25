@@ -212,7 +212,7 @@ def test_manifest_parameter_contract_defaults_and_canonical_region_ports() -> No
     array_separator = next(parameter for parameter in nodes["indusmind.format-text"]["parameters"] if parameter["key"] == "array_separator")
     assert array_separator["type"] == "integer" and array_separator["default"] == 0 and array_separator["enum"] == [0, 1]
     source_path = next(parameter for parameter in nodes["indusmind.image-load"]["parameters"] if parameter["key"] == "source_path")
-    assert source_path["default"] == "" and source_path["applies"] == "idle-only" and source_path["previewable"] is False
+    assert source_path["default"] == "" and source_path["applies"] == "read-only" and source_path["writable"] is False and source_path["previewable"] is False
     assert all(parameter["applies"] in {"next-run", "idle-only", "read-only"} for node in manifest["nodes"] for parameter in node["parameters"])
     assert {port["portId"] for port in connected["outputPorts"]} >= {"region_count", "regions"}
     assert {port["portId"] for port in nodes["indusmind.select-shape"]["outputPorts"]} >= {"region_count", "selected_regions"}

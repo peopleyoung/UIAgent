@@ -75,8 +75,16 @@ def _operator_from(request: Request) -> str:
     return value[:64] if value else "local"
 
 
-def router(manifest_for: Callable[[str], dict[str, Any]], publish: Callable[[dict[str, Any]], Awaitable[None]]) -> APIRouter:
+def router(
+    manifest_for: Callable[[str], dict[str, Any]],
+    publish: Callable[[dict[str, Any]], Awaitable[None]],
+    require_designer: Callable[[Request], Any] | None = None,
+) -> APIRouter:
     routes = APIRouter(prefix="/api/v1")
+
+    def enforce_designer(request: Request) -> None:
+        if require_designer is not None:
+            require_designer(request)
 
     def validated(payload: dict[str, Any]) -> dict[str, Any]:
         clean_payload(payload)
@@ -98,6 +106,7 @@ def router(manifest_for: Callable[[str], dict[str, Any]], publish: Callable[[dic
 
     @routes.post("/documents", status_code=201)
     async def create_document(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        enforce_designer(request)
         return await saved(store().save(validated(payload), operator=_operator_from(request), summary="create"))
 
     @routes.get("/documents/{document_id}")
@@ -106,6 +115,7 @@ def router(manifest_for: Callable[[str], dict[str, Any]], publish: Callable[[dic
 
     @routes.put("/documents/{document_id}")
     async def put_document(document_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        enforce_designer(request)
         match = request.headers.get("if-match", "").strip('"')
         if not match.isdigit():
             raise StoreError(409, "IF_MATCH_REQUIRED")
@@ -120,6 +130,7 @@ def router(manifest_for: Callable[[str], dict[str, Any]], publish: Callable[[dic
 
     @routes.post("/documents/{document_id}/rollback")
     async def rollback(document_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+        enforce_designer(request)
         if set(payload) != {"targetRevision", "expectedRevision"} or any(type(v) is not int or v < 1 for v in payload.values()):
             raise StoreError(422, "ROLLBACK_SCHEMA")
         result = store().rollback(
@@ -134,6 +145,7 @@ def router(manifest_for: Callable[[str], dict[str, Any]], publish: Callable[[dic
 
     @routes.post("/schemes/{scheme_id}/documents/default", status_code=201)
     async def default_document(scheme_id: str, request: Request) -> dict[str, Any]:
+        enforce_designer(request)
         payload = generate(manifest_for(scheme_id))
         result, doc = store().save_or_update(payload, operator=_operator_from(request), summary="default")
         await saved(result)
@@ -141,6 +153,7 @@ def router(manifest_for: Callable[[str], dict[str, Any]], publish: Callable[[dic
 
     @routes.post("/templates/import", status_code=201)
     async def import_template(request: Request) -> dict[str, Any]:
+        enforce_designer(request)
         form = await request.form(max_files=1, max_fields=0)
         upload = form.get("file")
         if not isinstance(upload, (UploadFile, StarletteUploadFile)) or not (upload.filename or "").endswith(".imui.json"):

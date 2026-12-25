@@ -428,7 +428,7 @@ class Scheme:
             for i, n in enumerate(f.get("nodes", [])):
                 nid = _uuid(n["id"], ""); op = n.get("operator", {}); oid, version = str(op.get("id")), int(op.get("contractVersion", 0)); supported = registry.supported(oid, version)
                 params = []
-                writable_keys = {"method", "threshold", "invert", "block_size", "offset", "connectivity", "keep", "min_area", "max_area", "feature", "min", "max", "color_seed", "draw_bounding_rect", "draw_centroid", "draw_contour", "draw_convex_hull", "draw_fit_ellipse", "draw_min_circle", "draw_rotated_rect", "conditions", "mode", "items", "separator", "element_separator", "array_separator", "end_type", "hex_output", "expected", "ignore_case", "operation", "target_type", "decimals", "expression", "output_type", "source_mode", "source_loop", "source_path"}
+                writable_keys = {"method", "threshold", "invert", "block_size", "offset", "connectivity", "keep", "min_area", "max_area", "feature", "min", "max", "color_seed", "draw_bounding_rect", "draw_centroid", "draw_contour", "draw_convex_hull", "draw_fit_ellipse", "draw_min_circle", "draw_rotated_rect", "conditions", "mode", "items", "separator", "element_separator", "array_separator", "end_type", "hex_output", "expected", "ignore_case", "operation", "target_type", "decimals", "expression", "output_type", "source_loop"}
                 for key, wrapped in n.get("parameters", {}).items():
                     source_pointer = f"/project/flows/{self.flows.index(f)}/nodes/{i}/parameters/{key}"
                     raw_type = str(wrapped.get("type", "string")) if isinstance(wrapped, dict) else "string"

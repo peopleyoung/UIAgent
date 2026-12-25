@@ -74,7 +74,7 @@ describe('A2UI v1.0 dual Catalog and surface lifecycle', () => {
     expect(document.querySelector('[data-component-id="panel"]')).toBeTruthy()
 
     // Action dispatch runs through MessageProcessor without unhandled rejection
-    fireEvent.click(screen.getByText('建议变更'))
+    fireEvent.click(screen.getByText('应用参数'))
     expect(dispatched).toContain(`${surfaceId}:panel:param.propose`)
 
     act(() => {
@@ -98,7 +98,8 @@ describe('A2UI v1.0 dual Catalog and surface lifecycle', () => {
     const createObjectURL = vi.fn(() => 'blob:mock-frame-1')
     const revokeObjectURL = vi.fn()
     vi.stubGlobal('URL', { ...URL, createObjectURL, revokeObjectURL })
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new Blob(['img'], { type: 'image/jpeg' }), { status: 200 })))
+    const frameFetch = vi.fn().mockResolvedValue(new Response(new Blob(['img'], { type: 'image/jpeg' }), { status: 200 }))
+    vi.stubGlobal('fetch', frameFetch)
 
     const processor = createProcessor(async () => undefined, { validationConfig: STRICT_VALIDATION })
     const surfaceId = '00000000-0000-4000-8000-000000000010'
@@ -129,6 +130,10 @@ describe('A2UI v1.0 dual Catalog and surface lifecycle', () => {
     const surface = processor.getSurface(surfaceId)!
     const view = render(<RenderSurface surface={surface} selected={undefined} onSelect={() => undefined} onMove={() => undefined} onResize={() => undefined} editable />)
     await waitFor(() => expect(document.querySelector('img')?.getAttribute('src')).toBe('blob:mock-frame-1'))
+    expect(frameFetch).toHaveBeenCalledWith(
+      '/api/v1/frames/00000000-0000-4000-8000-000000000099',
+      expect.objectContaining({ credentials: 'same-origin' }),
+    )
     expect(document.querySelector('img')?.getAttribute('draggable')).toBe('false')
     expect(document.querySelector('svg[aria-label="检测叠加层"]')?.getAttribute('preserveAspectRatio')).toBe('xMidYMid slice')
     expect(document.querySelector('rect')?.getAttribute('opacity')).toBe('0.6')
@@ -137,6 +142,58 @@ describe('A2UI v1.0 dual Catalog and surface lifecycle', () => {
     expect(screen.getByText('#3 · 640×480')).toBeTruthy()
     view.unmount()
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-frame-1')
+    processor.dispose()
+  })
+
+  it('prevents NaN drafts on cleared numeric input, forwards drafts on preview, and respects designAuthorized', () => {
+    const actions: { name: string; context: Record<string, unknown> }[] = []
+    const processor = createProcessor(async (action) => {
+      actions.push({ name: action.name, context: action.context })
+    }, { validationConfig: STRICT_VALIDATION })
+    const surfaceId = '00000000-0000-4000-8000-000000000011'
+    const bindingId = '00000000-0000-4000-8000-000000000022'
+    processor.processMessages({
+      version: '1.0',
+      createSurface: {
+        surfaceId,
+        catalogId: VISION_CATALOG_ID,
+        components: [
+          { id: 'root', component: 'GridLayout', columns: 12, rows: 8, gap: 12, items: [{ componentId: 'panel', x: 0, y: 0, w: 4, h: 2 }] },
+          {
+            id: 'panel',
+            component: 'ParamControlPanel',
+            title: '参数',
+            previewEnabled: true,
+            parameters: [{ bindingId, flowId: '00000000-0000-4000-8000-000000000023', nodeId: '00000000-0000-4000-8000-000000000024', key: 'threshold', label: '阈值', type: 'integer', value: 128, readOnly: false }],
+            onPropose: { event: { name: 'param.propose' } },
+            onReset: { event: { name: 'param.reset' } },
+          },
+        ],
+        dataModel: {},
+      },
+    })
+    const surface = processor.getSurface(surfaceId)!
+    const view = render(<RenderSurface surface={surface} selected={undefined} onSelect={() => undefined} onMove={() => undefined} onResize={() => undefined} editable designAuthorized />)
+
+    const input = screen.getByLabelText('阈值') as HTMLInputElement
+    const applyBtn = screen.getByRole('button', { name: '应用参数' }) as HTMLButtonElement
+    // Clearing numeric input displays empty string and disables apply button without producing NaN
+    fireEvent.change(input, { target: { value: '' } })
+    expect(input.value).toBe('')
+    expect(applyBtn.disabled).toBe(true)
+
+    // Typing a valid integer re-enables apply and forwards edited value on preview click
+    fireEvent.change(input, { target: { value: '165' } })
+    expect(applyBtn.disabled).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: '试算预览' }))
+    expect(actions.at(-1)).toEqual({ name: 'param.preview', context: { drafts: { [bindingId]: 165 } } })
+
+    // designAuthorized=false disables all parameter write buttons
+    view.rerender(<RenderSurface surface={surface} selected={undefined} onSelect={() => undefined} onMove={() => undefined} onResize={() => undefined} editable designAuthorized={false} />)
+    expect((screen.getByRole('button', { name: '应用参数' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '试算预览' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '重置参数' }) as HTMLButtonElement).disabled).toBe(true)
+    view.unmount()
     processor.dispose()
   })
 })

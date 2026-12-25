@@ -10,6 +10,8 @@ from uiagent import app as app_module
 
 SAMPLE = Path(__file__).parents[3] / "examples/02_定子_全局触发_TCP_算法示例版.improject"
 
+pytestmark = pytest.mark.usefixtures("legacy_authenticated_client")
+
 
 def test_new_broadcast_recovers_health_while_history_remains_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("UIAGENT_START_TCP", "1")

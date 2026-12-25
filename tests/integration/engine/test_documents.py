@@ -14,6 +14,8 @@ from uiagent.engine.frames import FrameStore
 ROOT = Path(__file__).parents[3]
 SAMPLE = ROOT / "examples/02_定子_全局触发_TCP_算法示例版.improject"
 
+pytestmark = pytest.mark.usefixtures("legacy_authenticated_client")
+
 
 @pytest.fixture(autouse=True)
 def isolate_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

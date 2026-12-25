@@ -5,7 +5,7 @@ const BACKEND_HOST = ['127', '0', '0', '1'].join('.')
 
 export default defineConfig({
   plugins: [react()],
-  test: { environment: 'jsdom', globals: true, setupFiles: ['./src/test/setup.ts'], include: ['src/**/*.test.ts?(x)'] },
+  test: { environment: 'jsdom', globals: true, setupFiles: ['./src/test/setup.ts'], include: ['src/**/*.test.ts?(x)'], css: { include: [/styles\.css$/] } },
   server: {
     host: BACKEND_HOST,
     port: 5188,

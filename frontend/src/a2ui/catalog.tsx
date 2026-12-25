@@ -23,12 +23,14 @@ const selectionContext = React.createContext<{
   onResize: (id: string, dw: number, dh: number) => void
   onActionError?: UiActionError
   editable: boolean
+  designAuthorized: boolean
 }>({
   selected: undefined,
   onSelect: () => undefined,
   onMove: () => undefined,
   onResize: () => undefined,
   editable: false,
+  designAuthorized: true,
 })
 
 const dispatch = async (
@@ -49,6 +51,7 @@ const dispatch = async (
 async function fetchFrameBlobUrl(url: string, signal: AbortSignal): Promise<string> {
   const response = await fetch(url, {
     signal,
+    credentials: 'same-origin',
     headers: { Accept: 'image/webp,image/jpeg,*/*' },
   })
   if (response.status === 410) {
@@ -296,10 +299,18 @@ function GridView({ props, buildChild, context }: ReactA2uiComponentProps<JsonRe
 
 function SimpleView({ props, context }: ReactA2uiComponentProps<JsonRecord>) {
   const surface = useA2uiSurface()
-  const { editable, onActionError } = React.useContext(selectionContext)
+  const { editable, designAuthorized, onActionError } = React.useContext(selectionContext)
   const id = context.componentModel.id
   const name = context.componentModel.type
   const value = props.value
+  const parameters = Array.isArray(props.parameters) ? props.parameters as JsonRecord[] : []
+  const [drafts, setDrafts] = useState<Record<string, unknown>>({})
+  const [rawInputs, setRawInputs] = useState<Record<string, string>>({})
+  const parameterSnapshot = JSON.stringify(parameters.map((parameter) => [parameter.bindingId, parameter.value]))
+  useEffect(() => {
+    setDrafts({})
+    setRawInputs({})
+  }, [name, parameterSnapshot])
 
   if (name === 'OkNgLamp') {
     const unknown = props.unknown === true
@@ -446,36 +457,133 @@ function SimpleView({ props, context }: ReactA2uiComponentProps<JsonRecord>) {
 
   if (name === 'ParamControlPanel') {
     if (!editable) return null
-    const parameters = Array.isArray(props.parameters) ? props.parameters as JsonRecord[] : []
     const onReset = props.onReset as JsonRecord | undefined
     const resetEvent = onReset?.event as JsonRecord | undefined
     const resetContext = (resetEvent?.context ?? {}) as JsonRecord
+    const buildPreviewDrafts = (): JsonRecord => {
+      const out: JsonRecord = {}
+      for (const parameter of parameters) {
+        const bid = text(parameter.bindingId)
+        const currentValue = drafts[bid] !== undefined ? drafts[bid] : parameter.value
+        if (!bid || currentValue === undefined) continue
+        if (typeof currentValue === 'number' && !Number.isFinite(currentValue)) continue
+        out[bid] = currentValue
+      }
+      return out
+    }
     return (
       <article className="parameter-panel">
         <div className="param-head">
           <h3>{text(props.title, '参数')}</h3>
           {onReset ? (
-            <button type="button" className="param-reset" onClick={() => void dispatch(surface, id, 'param.reset', resetContext, onActionError)}>
+            <button
+              type="button"
+              className="param-reset"
+              disabled={!designAuthorized}
+              title={designAuthorized ? undefined : '需要 designer 或 admin 角色'}
+              onClick={() => void dispatch(surface, id, 'param.reset', resetContext, onActionError)}
+            >
               重置参数
             </button>
           ) : null}
         </div>
-        {parameters.map((parameter) => (
-          <label key={text(parameter.bindingId)}>
-            {text(parameter.label)}
-            <output>{String(parameter.value ?? '')}</output>
-            {parameter.readOnly === true ? (
-              <span>只读</span>
-            ) : (
-              <button
-                type="button"
-                onClick={() => void dispatch(surface, id, 'param.propose', { bindingId: parameter.bindingId, value: parameter.value }, onActionError)}
-              >
-                建议变更
-              </button>
-            )}
-          </label>
-        ))}
+        {props.previewEnabled === true ? (
+          <button
+            type="button"
+            className="param-preview"
+            disabled={!designAuthorized}
+            title={designAuthorized ? undefined : '需要 designer 或 admin 角色'}
+            onClick={() => void dispatch(surface, id, 'param.preview', { drafts: buildPreviewDrafts() }, onActionError)}
+          >
+            试算预览
+          </button>
+        ) : null}
+        {parameters.map((parameter) => {
+          const bid = text(parameter.bindingId)
+          const isNumeric = parameter.type === 'integer' || parameter.type === 'number'
+          const rawValue = rawInputs[bid]
+          const hasInvalidNumericDraft = isNumeric && rawValue !== undefined && (rawValue.trim() === '' || drafts[bid] === undefined)
+          return (
+            <label key={bid}>
+              {text(parameter.label)}
+              {parameter.readOnly === true ? <output>{String(parameter.value ?? '')}</output> : parameter.enum && Array.isArray(parameter.enum) ? (
+                <select
+                  aria-label={text(parameter.label)}
+                  disabled={!designAuthorized}
+                  value={String(drafts[bid] ?? parameter.value ?? '')}
+                  onChange={(event) => {
+                    const options = parameter.enum as unknown[]
+                    const option = options.find((item) => String(item) === event.target.value)
+                    setDrafts((current) => ({ ...current, [bid]: option }))
+                  }}
+                >
+                  {(parameter.enum as unknown[]).map((option) => <option key={String(option)} value={String(option)}>{String(option)}</option>)}
+                </select>
+              ) : parameter.type === 'boolean' ? (
+                <input
+                  aria-label={text(parameter.label)}
+                  type="checkbox"
+                  disabled={!designAuthorized}
+                  checked={Boolean(drafts[bid] ?? parameter.value)}
+                  onChange={(event) => setDrafts((current) => ({ ...current, [bid]: event.target.checked }))}
+                />
+              ) : (
+                <input
+                  aria-label={text(parameter.label)}
+                  type={isNumeric ? 'number' : 'text'}
+                  disabled={!designAuthorized}
+                  min={typeof parameter.min === 'number' ? parameter.min : undefined}
+                  max={typeof parameter.max === 'number' ? parameter.max : undefined}
+                  step={typeof parameter.step === 'number' ? parameter.step : undefined}
+                  value={rawValue !== undefined ? rawValue : String(drafts[bid] ?? parameter.value ?? '')}
+                  onChange={(event) => {
+                    const nextText = event.target.value
+                    setRawInputs((current) => ({ ...current, [bid]: nextText }))
+                    if (!isNumeric) {
+                      setDrafts((current) => ({ ...current, [bid]: nextText }))
+                      return
+                    }
+                    if (nextText.trim() === '') {
+                      setDrafts((current) => {
+                        const next = { ...current }
+                        delete next[bid]
+                        return next
+                      })
+                      return
+                    }
+                    const parsed = parameter.type === 'integer'
+                      ? (/^[+-]?\d+$/.test(nextText.trim()) ? Number.parseInt(nextText.trim(), 10) : Number.NaN)
+                      : Number(nextText)
+                    if (Number.isFinite(parsed)) {
+                      setDrafts((current) => ({ ...current, [bid]: parsed }))
+                    } else {
+                      setDrafts((current) => {
+                        const next = { ...current }
+                        delete next[bid]
+                        return next
+                      })
+                    }
+                  }}
+                />
+              )}
+              {parameter.readOnly === true ? (
+                <span>只读</span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!designAuthorized || hasInvalidNumericDraft}
+                  title={designAuthorized ? undefined : '需要 designer 或 admin 角色'}
+                  onClick={() => {
+                    if (hasInvalidNumericDraft) return
+                    void dispatch(surface, id, 'param.propose', { bindingId: parameter.bindingId, value: drafts[bid] ?? parameter.value }, onActionError)
+                  }}
+                >
+                  应用参数
+                </button>
+              )}
+            </label>
+          )
+        })}
       </article>
     )
   }
@@ -549,6 +657,7 @@ export function RenderSurface({
   onResize,
   onActionError,
   editable,
+  designAuthorized = true,
 }: {
   surface: SurfaceModel<ReactCatalogComponent>
   selected: string | undefined
@@ -557,9 +666,10 @@ export function RenderSurface({
   onResize: (id: string, dw: number, dh: number) => void
   onActionError?: UiActionError
   editable: boolean
+  designAuthorized?: boolean
 }) {
   return (
-    <selectionContext.Provider value={{ selected, onSelect, onMove, onResize, onActionError, editable }}>
+    <selectionContext.Provider value={{ selected, onSelect, onMove, onResize, onActionError, editable, designAuthorized }}>
       <A2uiSurface surface={surface} />
     </selectionContext.Provider>
   )

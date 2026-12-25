@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: docker/backend.Dockerfile
       target: runtime
-    image: uiagent-backend:m2
+    image: uiagent-backend:m3
     environment:
       OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"
       UIAGENT_START_TCP: "1"
@@ -12,6 +12,17 @@ services:
       UIAGENT_TCP_BIND_PORT: "15088"
       UIAGENT_IMAGE_ROOT: "/mnt/uiagent-images"
       UIAGENT_ALLOWED_IMAGE_ROOTS: "/mnt/uiagent-images:/app/examples"
+      UIAGENT_LLM_ALLOW_LOOPBACK: "false"
+      UIAGENT_LLM_BASE_URL: ${UIAGENT_LLM_BASE_URL:-}
+      UIAGENT_LLM_API_KEY: ${UIAGENT_LLM_API_KEY:-}
+      UIAGENT_LLM_MODEL: ${UIAGENT_LLM_MODEL:-}
+      UIAGENT_LLM_TIMEOUT_SECONDS: ${UIAGENT_LLM_TIMEOUT_SECONDS:-15}
+      UIAGENT_LLM_MAX_TOKENS: ${UIAGENT_LLM_MAX_TOKENS:-2048}
+      UIAGENT_LLM_ALLOWED_HOSTS: ${UIAGENT_LLM_ALLOWED_HOSTS:-}
+      UIAGENT_DEV_USERNAME: ${UIAGENT_DEV_USERNAME:-}
+      UIAGENT_DEV_PASSWORD_SHA256: ${UIAGENT_DEV_PASSWORD_SHA256:-}
+      UIAGENT_DEV_ALLOWED_ROLES: ${UIAGENT_DEV_ALLOWED_ROLES:-operator}
+      UIAGENT_SESSION_SECURE: ${UIAGENT_SESSION_SECURE:-false}
       UIAGENT_DATA_DIR: "/var/lib/uiagent/data"
     ports:
       - "${UIAGENT_HTTP_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_HTTP_PUBLISH_PORT:-8188}:8000"
@@ -43,7 +54,7 @@ services:
       context: .
       dockerfile: docker/frontend.Dockerfile
       target: runtime
-    image: uiagent-frontend:m2
+    image: uiagent-frontend:m3
     depends_on:
       backend:
         condition: service_healthy
@@ -72,7 +83,7 @@ services:
       context: .
       dockerfile: docker/backend.Dockerfile
       target: test
-    image: uiagent-backend:m2-test
+    image: uiagent-backend:m3-test
     profiles: [test]
     environment:
       OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"

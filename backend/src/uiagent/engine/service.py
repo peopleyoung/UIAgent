@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -39,6 +40,7 @@ class FlowRuntime:
     state: FlowState = FlowState.IDLE
     epoch: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    active_run_id: str | None = None
     last_run_id: str | None = None
     pending: int = 0
     cursor: int = 0
@@ -104,10 +106,13 @@ class EngineService:
         self.publish = publish
         self.tcp = tcp
         self.flows = {str(flow["id"]): FlowRuntime() for flow in scheme.flows}
-        self.events: list[dict[str, Any]] = []
+        self.events: deque[dict[str, Any]] = deque(maxlen=1000)
+        self._event_seq = 0
         self.stats_epoch = 0
         self.scheme_revision = 1
         self.parameter_revision = 1
+        self._committed_parameters: dict[tuple[str, str], Any] = {}
+        self._committed_typed_parameters: dict[tuple[str, str], Any] = {}
         self._global_lock = asyncio.Lock()
         self.aggregate_lock = asyncio.Lock()
         self._run_count = 0
@@ -121,13 +126,25 @@ class EngineService:
         self._stats_ng = 0
         self._batch_results: dict[str, dict[str, Any]] = {}
         self._communication_retry: dict[str, dict[str, Any]] = {}
+        self.preview_assets: dict[str, list[str]] = {}
+        self.preview_run_ids: dict[str, list[str]] = {}
+        self._initial_parameters: dict[tuple[str, str], Any] = {
+            (str(node["uuid"]), str(parameter["key"])): parameter["current"]
+            for node in scheme.manifest()["nodes"]
+            for parameter in node["parameters"]
+            if parameter["writable"]
+        }
         required = tuple(str(uuid5(scheme_uuid, "queue/" + str(queue["id"]))) for queue in scheme.project.get("dataQueues", []))
         self.coordinator = QueueCoordinator(self.queues, required, self.stats_epoch) if required else None
 
     def close(self) -> None:
         """Release resources owned by a replaced engine instance."""
+        if self._closed:
+            return
         self._closed = True
-        self.executor.shutdown(wait=False)
+        for runtime in self.flows.values():
+            runtime.epoch += 1
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
     @property
     def frame_seq(self) -> int:
@@ -139,6 +156,54 @@ class EngineService:
                 return flow, self.flows[str(flow["id"])]
         raise KeyError(flow_id)
 
+    def parameter_values(self) -> dict[str, dict[str, Any]]:
+        values: dict[str, dict[str, Any]] = {}
+        for flow in self.scheme.flows:
+            for node in flow.get("nodes", []):
+                node_id = str(UUID(str(node["id"])))
+                node_params: dict[str, Any] = {}
+                for key, wrapped in node.get("parameters", {}).items():
+                    key_str = str(key)
+                    if (node_id, key_str) in self._committed_parameters:
+                        node_params[key_str] = self._committed_parameters[(node_id, key_str)]
+                    else:
+                        node_params[key_str] = wrapped.get("value") if isinstance(wrapped, Mapping) else wrapped
+                values[node_id] = node_params
+        return values
+
+    def committed_typed_parameter(self, node_uuid: str, key: str, fallback: Any) -> Any:
+        return self._committed_typed_parameters.get((node_uuid, key), fallback)
+
+    def update_parameters(self, changes: list[dict[str, Any]]) -> str | None:
+        targets: list[tuple[str, dict[str, Any], str, object]] = []
+        effective_after_run_id: str | None = None
+        for change in changes:
+            flow, runtime = self._flow(str(change["flowId"]))
+            applies = str(change.get("applies", "next-run"))
+            if applies == "idle-only" and runtime.state not in {FlowState.IDLE, FlowState.ERROR}:
+                raise RuntimeError("ENGINE_BUSY")
+            if runtime.state == FlowState.RUNNING and (runtime.active_run_id or runtime.last_run_id):
+                effective_after_run_id = runtime.active_run_id or runtime.last_run_id
+            node = next((item for item in flow.get("nodes", []) if str(UUID(str(item["id"]))) == change["nodeId"]), None)
+            if node is None:
+                raise KeyError(str(change["nodeId"]))
+            entry = node.get("parameters", {}).get(change["key"])
+            if not isinstance(entry, dict) or "value" not in entry:
+                raise KeyError(str(change["key"]))
+            targets.append((str(change["nodeId"]), entry, str(change["key"]), change["value"]))
+        for node_id, entry, key, value in targets:
+            serialized = str(value) if entry.get("type") in {"unsignedInteger", "string"} and not isinstance(value, bool) else value
+            self._committed_parameters[(node_id, key)] = serialized
+            self._committed_typed_parameters[(node_id, key)] = value
+        self.parameter_revision += 1
+        return effective_after_run_id
+
+    def initial_parameter(self, node_uuid: str, key: str, fallback: Any) -> Any:
+        return self._initial_parameters.get((node_uuid, key), fallback)
+
+    def reset_parameters(self, changes: list[dict[str, Any]]) -> str | None:
+        return self.update_parameters(changes)
+
     def _event(self, payload: dict[str, Any]) -> dict[str, Any]:
         event = dict(payload)
         self.events.append(event)
@@ -147,7 +212,8 @@ class EngineService:
     async def _publish(self, payload: dict[str, Any]) -> None:
         if self._closed:
             return
-        event = self._event({"seq": len(self.events) + 1, **payload})
+        self._event_seq += 1
+        event = self._event({"seq": self._event_seq, **payload})
         if self.publish:
             await self.publish(event)
 
@@ -169,6 +235,7 @@ class EngineService:
         overlays: list[dict[str, Any]],
         region_count: int,
         ok_ng: bool,
+        preview_session_id: str = "",
     ) -> None:
         self._frame_seq += 1
         height, width = int(frame.image.shape[0]), int(frame.image.shape[1])
@@ -181,6 +248,7 @@ class EngineService:
                 "frameSeq": self._frame_seq,
                 "frameId": frame.frame_id,
                 "preview": preview,
+                **({"previewSessionId": preview_session_id} if preview and preview_session_id else {}),
                 "source": frame.source,
                 "dataModel": {
                     "flowId": flow_id,
@@ -294,12 +362,18 @@ class EngineService:
             runtime.pending += 1
         self._run_count += 1
         run_id = str(uuid4())
+        preview_session_id = str((payload or {}).get("preview_session_id", "")) if preview else ""
+        if preview and preview_session_id:
+            self.preview_run_ids.setdefault(preview_session_id, []).append(run_id)
         epoch = runtime.epoch
-        execution_runtime = FlowRuntime(epoch=epoch) if preview else runtime
+        execution_runtime = FlowRuntime(epoch=epoch, image_cursor=0) if preview else runtime
         if not preview:
             runtime.last_run_id = run_id
+            runtime.active_run_id = run_id
             runtime.state = FlowState.RUNNING if _resume else FlowState.SINGLE_STEP if runtime.state == FlowState.SINGLE_STEP else FlowState.RUNNING
             await self._publish({"type": "engine.state", "flowId": str(flow["id"]), "runId": run_id, "state": runtime.state.value, "statsEpoch": run_stats_epoch})
+        elif preview_session_id:
+            await self._publish({"type": "engine.state", "flowId": str(flow["id"]), "runId": run_id, "state": "Preview", "statsEpoch": run_stats_epoch, "preview": True, "previewSessionId": preview_session_id})
         try:
             async def execute_run() -> dict[str, Any]:
                 result = await asyncio.wait_for(
@@ -316,6 +390,7 @@ class EngineService:
                         aggregate_batch,
                         run_stats_epoch,
                         _resume,
+                        preview_session_id,
                     ),
                     FLOW_TIMEOUT_SECONDS,
                 )
@@ -351,6 +426,8 @@ class EngineService:
             return {"runId": run_id, "flowId": str(flow["id"]), "state": "Error", "errorCode": "FLOW_TIMEOUT"}
         finally:
             if not preview:
+                if runtime.active_run_id == run_id:
+                    runtime.active_run_id = None
                 runtime.pending = max(0, runtime.pending - 1)
             self._run_count = max(0, self._run_count - 1)
 
@@ -368,8 +445,10 @@ class EngineService:
         aggregate_batch: AggregateBatch | None,
         run_stats_epoch: int,
         resume: bool,
+        preview_session_id: str,
     ) -> dict[str, Any]:
         flow_id = str(flow["id"])
+        committed_snapshot = dict(self._committed_parameters)
         node_by_id = {str(node["id"]): node for node in flow.get("nodes", [])}
         order = topological_order(flow.get("nodes", []), flow.get("executionConnections", []), flow.get("inputSubscriptions", []))
         subscriptions = flow.get("inputSubscriptions", [])
@@ -395,11 +474,30 @@ class EngineService:
         has_inspection_result = False
         selected_order = order[runtime.cursor : runtime.cursor + 1] if single_step else order[runtime.cursor :] if resuming else order
         for node_id in selected_order:
+            if self._closed:
+                return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "ENGINE_REPLACED"}
             if runtime.epoch != epoch:
                 return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "STOPPED"}
             node = node_by_id[node_id]
             op_id = str(node["operator"]["id"])
             params = {key: wrapped.get("value") if isinstance(wrapped, Mapping) else wrapped for key, wrapped in node.get("parameters", {}).items()}
+            try:
+                canonical_node_id = str(UUID(node_id))
+            except ValueError:
+                canonical_node_id = node_id
+            for (param_node_id, param_key), param_value in committed_snapshot.items():
+                if param_node_id == canonical_node_id or param_node_id == node_id:
+                    params[param_key] = param_value
+            overrides = payload.get("parameter_overrides", {})
+            if isinstance(overrides, Mapping):
+                node_overrides = overrides.get(node_id)
+                if node_overrides is None:
+                    try:
+                        node_overrides = overrides.get(str(UUID(node_id)))
+                    except ValueError:
+                        node_overrides = None
+                if isinstance(node_overrides, Mapping):
+                    params.update({str(key): value for key, value in node_overrides.items()})
             node_inputs: dict[str, PortValue] = {key: PortValue.of(value) for key, value in inputs.get(node_id, {}).items()}
             for sub in subscriptions:
                 if str(sub.get("targetNodeId")) != node_id:
@@ -411,6 +509,8 @@ class EngineService:
             context = RunContext(flow_id=flow_id, run_id=UUID(run_id), scheme_revision=self.scheme_revision, parameter_revision=self.parameter_revision, source_frame_id=frame_id, cycle_id=cycle_id, stats_epoch=run_stats_epoch, epoch=epoch, preview=preview, trigger_origin=trigger_origin, payload=context_payload)
             operator = registry.get(op_id, int(node["operator"]["contractVersion"]))
             async with self._node_slots:
+                if self._closed:
+                    return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "ENGINE_REPLACED"}
                 future = asyncio.get_running_loop().run_in_executor(self.executor, operator.execute, node_inputs, OperatorParameters.model_validate(params), context)
                 try:
                     result = await asyncio.wait_for(future, NODE_TIMEOUT_SECONDS)
@@ -418,9 +518,23 @@ class EngineService:
                     if not preview:
                         runtime.epoch += 1
                     return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "NODE_TIMEOUT"}
+            if self._closed:
+                return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "ENGINE_REPLACED"}
+            if runtime.epoch != epoch:
+                return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "STOPPED"}
             if result.state != RunState.OK:
-                await self._publish({"type": "node.error", "flowId": flow_id, "runId": run_id, "nodeId": node_id, "error": result.error, "errorCode": result.error_code})
+                await self._publish({
+                    "type": "node.error",
+                    "flowId": flow_id,
+                    "runId": run_id,
+                    "nodeId": node_id,
+                    "error": result.error,
+                    "errorCode": result.error_code,
+                    **({"preview": True, "previewSessionId": preview_session_id} if preview else {}),
+                })
                 return {"runId": run_id, "flowId": flow_id, "state": "Error", "error": result.error, "errorCode": result.error_code}
+            if self._closed or runtime.epoch != epoch:
+                return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "ENGINE_REPLACED" if self._closed else "STOPPED"}
             if not preview:
                 runtime.image_cursor = image_cursor_state["value"]
             for port, value in result.outputs.items():
@@ -494,7 +608,13 @@ class EngineService:
                             region_count=final_region_count,
                             ok_ng=final_ok_ng,
                         )
-            await self._publish({"type": "node.ok", "flowId": flow_id, "runId": run_id, "nodeId": node_id})
+            await self._publish({
+                "type": "node.ok",
+                "flowId": flow_id,
+                "runId": run_id,
+                "nodeId": node_id,
+                **({"preview": True, "previewSessionId": preview_session_id} if preview else {}),
+            })
 
         if single_step:
             runtime.step_outputs = dict(outputs)
@@ -524,8 +644,13 @@ class EngineService:
                     overlays=final_overlays,
                     region_count=final_region_count,
                     ok_ng=final_ok_ng,
+                    preview_session_id=preview_session_id,
                 )
+                if preview and preview_session_id:
+                    self.preview_assets.setdefault(preview_session_id, []).append(frame_id)
 
+        if self._closed or runtime.epoch != epoch:
+            return {"runId": run_id, "flowId": flow_id, "state": "Error", "errorCode": "ENGINE_REPLACED" if self._closed else "STOPPED"}
         if not preview:
             if has_inspection_result and run_stats_epoch == self.stats_epoch:
                 async with self._global_lock:
@@ -556,7 +681,7 @@ class EngineService:
                 aggregate_batch,
                 run_stats_epoch,
             )
-        await self._publish({"type": "engine.state", "flowId": flow_id, "runId": run_id, "state": runtime.state.value, "statsEpoch": self.stats_epoch})
+        await self._publish({"type": "engine.state", "flowId": flow_id, "runId": run_id, "state": "Preview" if preview else runtime.state.value, "statsEpoch": self.stats_epoch, "preview": preview, **({"previewSessionId": preview_session_id} if preview and preview_session_id else {})})
         return {"runId": run_id, "flowId": flow_id, "state": "Ok", "outputs": _json_value(last_outputs), "frameId": frame_id}
 
     async def _commit_effects(
@@ -764,8 +889,20 @@ class EngineService:
             return FlowState.ERROR
         return FlowState.IDLE
 
-    async def clear_stats(self) -> dict[str, Any]:
+    async def clear_stats(self, expected_epoch: int | None = None) -> dict[str, Any]:
         async with self._global_lock:
+            if expected_epoch is not None and expected_epoch != self.stats_epoch:
+                raise RuntimeError("STATS_EPOCH_CONFLICT")
+            old_epoch = self.stats_epoch
+            vars_snapshot = await self.variables.snapshot()
+            raw_total = vars_snapshot.get("ProductTotal")
+            raw_ok = vars_snapshot.get("ProductOK")
+            if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool):
+                prev_total = int(raw_total)
+                prev_ok = int(raw_ok) if isinstance(raw_ok, (int, float)) and not isinstance(raw_ok, bool) else 0
+            else:
+                prev_total, prev_ok = self._stats_total, self._stats_ok
+            previous = {"total": prev_total, "ok": prev_ok}
             self.stats_epoch += 1
             self._series.clear()
             self._rows.clear()
@@ -775,9 +912,12 @@ class EngineService:
             await self.variables.reset()
             cleared = await self.coordinator.clear(self.stats_epoch) if self.coordinator else 0
         await self._publish(await self._statistics_event())
-        return {"statsEpoch": self.stats_epoch, "clearedRows": cleared, "variables": await self.variables.snapshot()}
+        return {"statsEpoch": self.stats_epoch, "oldEpoch": old_epoch, "newEpoch": self.stats_epoch, "previous": previous, "discardedRows": cleared, "clearedRows": cleared, "variables": await self.variables.snapshot()}
 
     async def retry_batch(self, batch_id: str) -> dict[str, Any]:
+        committed = self._batch_results.get(batch_id)
+        if committed is not None:
+            return {"batchId": batch_id, "state": committed.get("state", "Ok"), "result": committed, "idempotent": True}
         if not self.coordinator:
             raise KeyError(batch_id)
         batch = await self.coordinator.retry(batch_id)

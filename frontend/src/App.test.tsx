@@ -53,6 +53,17 @@ afterEach(() => {
 })
 
 describe('live A2UI subscription lifecycle', () => {
+  it('applies the global dark option palette to selects outside the toolbar', () => {
+    const select = document.createElement('select')
+    select.className = 'doc-select'
+    select.innerHTML = '<option>方案</option>'
+    document.body.append(select)
+
+    expect(getComputedStyle(select.options[0]!).backgroundColor).toBe('rgb(14, 23, 32)')
+    expect(getComputedStyle(select.options[0]!).color).toBe('rgb(231, 238, 247)')
+    select.remove()
+  })
+
   it('keeps one WebSocket and Surface across a 10 Hz stream, design edits, mode switch, and closes on unmount', async () => {
     const manifest = {
       schemeId: 'scheme-test',
@@ -67,6 +78,7 @@ describe('live A2UI subscription lifecycle', () => {
     totalMetric.value = { '@path': '/statistics/total' }
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
+      if (url === '/api/v1/session') return { ok: true, json: async () => ({ sessionId: 'sess-designer-1', csrfToken: 'csrf-1', expiresAt: '2099-01-01T00:00:00Z', role: 'designer' }) }
       if (url === '/api/v1/schemes') return { ok: true, json: async () => ({ schemes: [] }) }
       if (url === '/api/v1/schemes/import') return { ok: true, json: async () => ({ schemeId: manifest.schemeId, manifest }) }
       if (url === `/api/v1/schemes/${manifest.schemeId}/documents/default`) return { ok: true, json: async () => ({ document: { schemeId: manifest.schemeId, ...defaultDocument } }) }
@@ -76,6 +88,7 @@ describe('live A2UI subscription lifecycle', () => {
     vi.stubGlobal('WebSocket', MockWebSocket)
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const view = render(<App />)
+    await waitFor(() => expect(screen.getByText('角色 · designer')).toBeTruthy())
     const upload = screen.getByLabelText('导入方案')
     fireEvent.change(upload, { target: { files: [new File(['{}'], 'sample.improject')] } })
     await waitFor(() => expect(screen.getByText('1 个 Flow 已载入')).toBeTruthy())
@@ -161,6 +174,7 @@ describe('live A2UI subscription lifecycle', () => {
     const fetcher = vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
       void options
       const url = String(input)
+      if (url === '/api/v1/session') return { ok: true, json: async () => ({ sessionId: 'sess-designer-2', csrfToken: 'csrf-2', expiresAt: '2099-01-01T00:00:00Z', role: 'designer' }) }
       if (url === '/api/v1/schemes') return { ok: true, json: async () => ({ schemes: [] }) }
       if (url === '/api/v1/schemes/import') {
         importCount += 1
@@ -179,6 +193,7 @@ describe('live A2UI subscription lifecycle', () => {
     vi.stubGlobal('WebSocket', MockWebSocket)
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     render(<App />)
+    await waitFor(() => expect(screen.getByText('角色 · designer')).toBeTruthy())
     const upload = screen.getByLabelText('导入方案')
     const file = new File(['{}'], 'sample.improject')
     fireEvent.change(upload, { target: { files: [file] } })
@@ -217,8 +232,143 @@ describe('live A2UI subscription lifecycle', () => {
     const samplePicker = document.querySelector('.sample-picker')
     expect(samplePicker).toBeTruthy()
     expect(getComputedStyle(samplePicker!).display).not.toBe('none')
+    expect(screen.queryByText('导入方案')).toBeNull()
+    expect(screen.queryByText('保存设计')).toBeNull()
+    expect(screen.queryByText('UIAgent 对话')).toBeNull()
+    expect(screen.queryByLabelText('API Key')).toBeNull()
     fireEvent.change(screen.getByRole('combobox', { name: '仿真样本' }), { target: { value: 'ng' } })
     fireEvent.click(screen.getByRole('button', { name: '事件触发 · 焊接面' }))
     await waitFor(() => expect(fetcher.mock.calls.some(([url, options]) => String(url).endsWith(`/triggers/${triggerId}/execute`) && options && typeof options === 'object' && 'body' in options && JSON.parse(String(options.body)).variant === 'ng')).toBe(true))
+  })
+
+  it('enforces CSRF+credentials on writes, disables operator design controls, isolates foreign preview frames, and drops stale agent document fetches', async () => {
+    const schemeId = 'scheme-r2'
+    const flowId = '00000000-0000-4000-8000-000000000002'
+    const manifest = { schemeId, schemeRevision: 1, flows: [{ uuid: flowId, name: '焊接面', role: 'station' }], nodes: [], triggers: [] }
+    let resolveSession!: (value: unknown) => void
+    const sessionPromise = new Promise((resolve) => { resolveSession = resolve })
+    let resolveDocFetch!: (value: unknown) => void
+    const delayedDocPromise = new Promise((resolve) => { resolveDocFetch = resolve })
+    const doc1 = createDemoDocument()
+    let docSavedOnce = false
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/v1/session') return sessionPromise
+      if (url === '/api/v1/schemes') return { ok: true, json: async () => ({ schemes: [{ schemeId }] }) }
+      if (url === `/api/v1/schemes/${schemeId}/manifest`) return { ok: true, json: async () => manifest }
+      if (url.startsWith('/api/v1/documents?schemeId=')) {
+        return { ok: true, json: async () => ({ items: docSavedOnce ? [{ documentId: 'doc-newer', name: '较新文档', revision: 5 }] : [] }) }
+      }
+      if (url === '/api/v1/documents/doc-newer') return { ok: true, json: async () => ({ schemeId, name: '较新文档', documentRevision: 5, a2uiDocument: doc1.a2uiDocument, bindingSpec: doc1.bindingSpec }) }
+      if (url === '/api/v1/schemes/import') return { ok: true, json: async () => ({ schemeId, manifest }) }
+      if (url === '/api/v1/documents') {
+        docSavedOnce = true
+        return { ok: true, json: async () => ({ revision: 1 }) }
+      }
+      if (url === '/api/v1/agent/chat') {
+        return { ok: true, json: async () => ({ generationId: 'gen-1', conversationId: 'doc-stale', documentRevision: 1, generator: 'rules', validation: { valid: true }, explanation: 'stale reply' }) }
+      }
+      if (url === '/api/v1/documents/doc-stale') return delayedDocPromise
+      if (url === '/api/v1/agent/gateway' && init?.method === 'DELETE') return new Response(null, { status: 204 })
+      return { ok: false, json: async () => ({}) }
+    })
+    vi.stubGlobal('fetch', fetcher)
+    vi.stubGlobal('WebSocket', MockWebSocket)
+
+    const view = render(<App />)
+    await waitFor(() => expect(screen.getByText('1 个 Flow 已载入')).toBeTruthy())
+    // R2-H7: No WebSocket connects before /api/v1/session resolves
+    expect(MockWebSocket.instances).toHaveLength(0)
+
+    // Resolve as operator first: R2-H2 disables design writes and shows role prompt
+    resolveSession({ ok: true, json: async () => ({ sessionId: 'sess-op', csrfToken: 'csrf-op', expiresAt: '2099-01-01T00:00:00Z', role: 'operator' }) })
+    await waitFor(() => expect(screen.getByText(/当前角色 operator 仅可查看/)).toBeTruthy())
+    expect((screen.getByRole('button', { name: '保存设计' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByLabelText('导入方案') as HTMLInputElement).disabled).toBe(true)
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
+
+    // R2-H7: Foreign preview frame (different previewSessionId) must NOT leak to production DataModel
+    const ws = MockWebSocket.instances[0]!
+    act(() => ws.emit(new MessageEvent('message', {
+      data: JSON.stringify({
+        type: 'frame.updated',
+        preview: true,
+        previewSessionId: 'other-session-id',
+        flowId,
+        frameId: 'foreign-frame',
+        frameSeq: 99,
+        runId: 'run-foreign',
+      }),
+    })))
+    expect(document.querySelector('.vision-image')?.getAttribute('data-frame-seq')).not.toBe('99')
+    expect(screen.queryByLabelText('试算预览')).toBeNull()
+
+    // Unmount and re-render as admin to verify R2-B1 (CSRF+credentials on import/save + DELETE 204) and R2-M5 (stale chat doc fetch)
+    view.unmount()
+    MockWebSocket.instances = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/v1/session') return { ok: true, json: async () => ({ sessionId: 'sess-admin', csrfToken: 'csrf-admin', expiresAt: '2099-01-01T00:00:00Z', role: 'admin' }) }
+      return fetcher(input, init)
+    }))
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('角色 · admin')).toBeTruthy())
+    await waitFor(() => expect((screen.getByRole('button', { name: '保存设计' }) as HTMLButtonElement).disabled).toBe(false))
+
+    // R2-B1: saveDocument sends credentials: 'same-origin' and X-CSRF-Token
+    fireEvent.click(screen.getByRole('button', { name: '保存设计' }))
+    await waitFor(() => expect(screen.getByText('文档 v1')).toBeTruthy())
+    const saveCall = fetcher.mock.calls.find(([url, init]) => String(url) === '/api/v1/documents' && init?.method === 'POST')
+    expect(saveCall?.[1]?.credentials).toBe('same-origin')
+    expect(new Headers(saveCall?.[1]?.headers).get('X-CSRF-Token')).toBe('csrf-admin')
+
+    // R2-B1: Gateway DELETE 204 handled cleanly
+    fireEvent.click(screen.getByRole('button', { name: 'UIAgent 对话' }))
+    fireEvent.click(screen.getByRole('button', { name: '清除配置' }))
+    await waitFor(() => expect(screen.getByText(/网关热配置已清除/)).toBeTruthy())
+
+    // R2-M5: Agent chat triggers GET /documents/doc-stale; if documentRevision changes while awaiting, stale doc & reply are discarded
+    fireEvent.change(screen.getByLabelText('UIAgent 自然语言需求'), { target: { value: '生成新布局' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送并生成' }))
+    await waitFor(() => expect(fetcher.mock.calls.some(([url]) => String(url) === '/api/v1/documents/doc-stale')).toBe(true))
+    // Switch to newer saved document (revision 5) while GET /documents/doc-stale is still pending
+    fireEvent.change(screen.getByLabelText('选择已保存文档'), { target: { value: 'doc-newer' } })
+    await waitFor(() => expect(screen.getByText('文档 v5')).toBeTruthy())
+    const staleDoc = {
+      schemeId,
+      name: 'stale-doc',
+      documentRevision: 99,
+      a2uiDocument: doc1.a2uiDocument,
+      bindingSpec: doc1.bindingSpec,
+    }
+    resolveDocFetch({ ok: true, json: async () => staleDoc })
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(screen.getByText('文档 v5')).toBeTruthy()
+    expect(screen.queryByText('文档 v99')).toBeNull()
+    expect(screen.queryByText('stale reply')).toBeNull()
+  })
+
+  it('drains the 204 response body stream via response.text() when clearing gateway config', async () => {
+    const deleteResponse = new Response(null, { status: 204 })
+    const textSpy = vi.spyOn(deleteResponse, 'text')
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/v1/session') {
+        return { ok: true, json: async () => ({ sessionId: 'sess-admin-r3', csrfToken: 'csrf-admin-r3', expiresAt: '2099-01-01T00:00:00Z', role: 'admin' }) }
+      }
+      if (url === '/api/v1/schemes') return { ok: true, json: async () => ({ schemes: [] }) }
+      if (url === '/api/v1/agent/gateway/status') return { ok: true, json: async () => ({ configured: true, source: 'memory', baseUrlDisplay: 'https://llm.example', model: 'm' }) }
+      if (url === '/api/v1/agent/gateway' && init?.method === 'DELETE') return deleteResponse
+      return { ok: false, json: async () => ({}) }
+    })
+    vi.stubGlobal('fetch', fetcher)
+    vi.stubGlobal('WebSocket', MockWebSocket)
+
+    render(<App />)
+    await waitFor(() => expect(screen.getByText('角色 · admin')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'UIAgent 对话' }))
+    fireEvent.click(screen.getByRole('button', { name: '清除配置' }))
+    await waitFor(() => expect(screen.getByText(/网关热配置已清除/)).toBeTruthy())
+    expect(textSpy).toHaveBeenCalledTimes(1)
   })
 })

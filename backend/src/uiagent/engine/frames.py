@@ -109,6 +109,18 @@ class FrameStore:
             self._total_bytes = max(0, self._total_bytes - frame.bytes_size)
             self._mark_evicted(frame_id)
 
+    def remove(self, frame_id: str) -> bool:
+        """Remove an unreferenced frame, returning false when it is retained."""
+        if self._refs.get(frame_id, 0):
+            return False
+        for frame in tuple(self._frames):
+            if frame.frame_id == frame_id:
+                self._frames.remove(frame)
+                self._total_bytes = max(0, self._total_bytes - frame.bytes_size)
+                self._mark_evicted(frame_id)
+                return True
+        return False
+
     def retain(self, frame_id: str) -> None:
         self._refs[frame_id] = self._refs.get(frame_id, 0) + 1
 

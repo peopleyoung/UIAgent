@@ -8,7 +8,7 @@ import numpy as np
 from ...assets.security import PathMapper
 from ...assets.uploads import decode_upload
 from ...state import OperatorResult, RunContext
-from ...values import PortValue
+from ...values import ImageValue, PortValue
 from ._base import (
     BaseOperator,
     _as_image,
@@ -24,11 +24,21 @@ class SourceExhaustedError(RuntimeError):
     code = "SOURCE_EXHAUSTED"
 
 
+class PreviewAssetRequiredError(RuntimeError):
+    code = "PREVIEW_ASSET_REQUIRED"
+
+
 class ImageLoadOperator(BaseOperator):
     operator_id, contract_version = "indusmind.image-load", 3
 
     def run(self, inputs: Mapping[str, PortValue], params: Mapping[str, object], context: RunContext) -> OperatorResult:
         def work() -> dict[str, object]:
+            if context.preview:
+                preview_source = context.payload.get("preview_source_image")
+                if preview_source is not None:
+                    if isinstance(preview_source, ImageValue):
+                        return {"image": ImageValue(preview_source.image.copy(), source=preview_source.source), "source": preview_source.source, "sourceFrameId": str(context.run_id)}
+                    return {"image": _as_image(preview_source).copy(), "source": "provided", "sourceFrameId": str(context.run_id)}
             source = inputs.get("image", inputs.get("source"))
             if source is not None:
                 image = _as_image(source).copy()
@@ -42,6 +52,8 @@ class ImageLoadOperator(BaseOperator):
                 raise ValueError("unsupported image fallback")
             mapper = context.payload.get("path_mapper")
             if source_mode in {"image_folder", "image_file"} and path_text and not isinstance(mapper, PathMapper) and fallback == "off":
+                if context.preview:
+                    raise PreviewAssetRequiredError("preview asset is required when fallback is off")
                 raise ValueError("PATH_MAPPER_REQUIRED")
             if source_mode in {"image_folder", "image_file"} and path_text and isinstance(mapper, PathMapper):
                 path = mapper.resolve(path_text)
@@ -57,6 +69,11 @@ class ImageLoadOperator(BaseOperator):
                     key=lambda item: tuple((0, int(part)) if part.isdigit() else (1, part.casefold()) for part in re.split(r"(\d+)", item.name)),
                 )
                 if files:
+                    if context.preview:
+                        cursor = 0
+                        data = files[cursor].read_bytes()
+                        image = decode_upload(data)
+                        return {"image": image, "source": "mount", "sourceFrameId": str(context.run_id), "filename": files[cursor].name}
                     cursor_state = context.payload.get("image_cursor_state")
                     cursor_default = context.payload.get("image_cursor", 0)
                     cursor_value = cursor_state.get("value", cursor_default) if isinstance(cursor_state, dict) else cursor_default
@@ -74,6 +91,8 @@ class ImageLoadOperator(BaseOperator):
                         cursor_state["value"] = cursor + 1 if not source_loop else (cursor + 1) % len(files)
                     return {"image": image, "source": "mount", "sourceFrameId": str(context.run_id), "filename": files[cursor].name}
                 if fallback == "off":
+                    if context.preview:
+                        raise PreviewAssetRequiredError("preview asset is required when image source is empty")
                     raise SourceExhaustedError("image source is empty")
             mode = f"{context.payload.get('flow_name', '')} {params.get('variant', params.get('source_mode', 'ok'))}"
             image = synthetic_image(mode, f"20261223:{context.flow_id}", _integer(context.payload.get("sample_index", 0), "sample_index"), str(context.payload.get("variant", "")))

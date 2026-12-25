@@ -16,6 +16,8 @@ from uiagent.app import app
 PROJECT = Path(__file__).parents[3]
 SAMPLE = PROJECT / "examples/02_定子_全局触发_TCP_算法示例版.improject"
 
+pytestmark = pytest.mark.usefixtures("legacy_authenticated_client")
+
 
 @pytest.fixture(autouse=True)
 def use_ephemeral_tcp_port(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -37,7 +39,7 @@ def test_multipart_runtime_frames_ws_stats_and_asset_errors(monkeypatch, tmp_pat
         mapper = client.put(f"/api/v1/schemes/{scheme_id}/path-mapper", json={"roots": [str(tmp_path)]})
         assert mapper.status_code == 200
         assert client.put(f"/api/v1/schemes/{scheme_id}/path-mapper", json={"roots": []}).status_code == 422
-        assert client.delete(f"/api/v1/schemes/{scheme_id}/path-mapper").status_code == 200
+        assert client.delete(f"/api/v1/schemes/{scheme_id}/path-mapper", headers={"If-Match": str(mapper.json()["schemeRevision"])}).status_code == 200
         success, encoded = cv2.imencode(".png", np.zeros((8, 8), dtype=np.uint8))
         assert success
         valid_asset = client.post(f"/api/v1/schemes/{scheme_id}/assets", files={"file": ("small.png", encoded.tobytes(), "image/png")})
@@ -99,7 +101,7 @@ def test_multipart_runtime_frames_ws_stats_and_asset_errors(monkeypatch, tmp_pat
             assert too_large.headers["x-request-id"] == too_large.json()["error"]["requestId"]
         truncated = client.post(f"/api/v1/schemes/{scheme_id}/assets", files={"file": ("broken.png", b"\x89PNG\r\n\x1a\n" + bytes(25), "image/png")})
         assert truncated.status_code == 422
-        assert client.post(f"/api/v1/schemes/{scheme_id}/stats/clear").json()["statsEpoch"] == 1
+        assert client.post(f"/api/v1/schemes/{scheme_id}/stats/clear", json={"expectedStatsEpoch": 0}).json()["statsEpoch"] == 1
 
         try:
             with client.websocket_connect(f"/ws/v1/schemes/{scheme_id}", headers={"origin": "http://evil.example.com"}):
@@ -407,5 +409,33 @@ def test_runtime_drains_more_than_32_ready_aggregate_batches() -> None:
         consumed, variables, depths = client.portal.call(seed_and_drain)
         assert consumed == 35
         assert variables == {"ProductTotal": 35, "ProductOK": 35}
+        assert depths == [0, 0, 0]
+
+
+def test_one_hundred_out_of_order_three_queue_groups_count_once() -> None:
+    with TestClient(app) as client:
+        imported = client.post("/api/v1/schemes/import", files={"file": ("sample.improject", SAMPLE.read_bytes(), "application/octet-stream")})
+        assert imported.status_code == 201
+        from uiagent import app as app_module
+
+        async def seed_out_of_order() -> tuple[int, dict[str, object], list[int]]:
+            current_engine = app_module.engine
+            assert current_engine is not None and current_engine.coordinator is not None
+            sources = {current_engine.queue_source_ids[queue_id]: queue_id for queue_id in current_engine.coordinator.required}
+            rows = {
+                "dq-weld": "焊接面结果:true,缺陷区域个数:0\r\n",
+                "dq-crown": "皇冠面结果:true,缺陷区域个数:0\r\n",
+                "dq-outer": "外圆面结果:true,缺陷区域个数:0\r\n",
+            }
+            for index in range(100):
+                order = ("dq-weld", "dq-crown", "dq-outer") if index % 2 == 0 else ("dq-outer", "dq-weld", "dq-crown")
+                for source_id in order:
+                    await current_engine.queues[sources[source_id]].put(f"{rows[source_id]}-{index}", f"out-of-order-{index}")
+            await app_module._maybe_aggregate()
+            return current_engine.coordinator.consumed_batches, await app_module.variables.snapshot(), [queue.depth() for queue in current_engine.queues.values()]
+
+        consumed, variables, depths = client.portal.call(seed_out_of_order)
+        assert consumed == 100
+        assert variables == {"ProductTotal": 100, "ProductOK": 100}
         assert depths == [0, 0, 0]
 

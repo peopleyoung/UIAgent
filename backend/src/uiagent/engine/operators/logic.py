@@ -216,6 +216,87 @@ class SafeExpression:
         raise ValueError("expression syntax is not allowed")
 
     @staticmethod
+    def validate_syntax(source: str, allowed_names: set[str] | None = None) -> None:
+        if len(source) > 4096:
+            raise ValueError("expression is too long")
+        if re.search(r"<[A-Za-z_]\w*(?:$|(?=[^>]))", source):
+            raise ValueError("malformed placeholder")
+        placeholders = re.findall(r"<([A-Za-z_]\w*)>", source)
+        if allowed_names is not None:
+            for name in placeholders:
+                if name not in allowed_names:
+                    raise ValueError(f"undefined placeholder {name}")
+        normalized = re.sub(r"<([A-Za-z_]\w*)>", r"\1", source)
+        normalized = re.sub(r"\bif\s*\(", "iif(", normalized)
+        try:
+            tree = ast.parse(normalized, mode="eval")
+        except SyntaxError as exc:
+            raise ValueError("expression syntax is invalid") from exc
+        if sum(1 for _ in ast.walk(tree)) > 256:
+            raise ValueError("expression has too many AST nodes")
+
+        def walk(node: ast.AST, depth: int) -> None:
+            if depth > 32:
+                raise ValueError("expression is too deep")
+            if (
+                isinstance(node, ast.UnaryOp)
+                and isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.Constant)
+                and type(node.operand.value) is int
+                and node.operand.value == 2**63
+            ):
+                return
+            if (
+                isinstance(node, ast.UnaryOp)
+                and isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.BinOp)
+                and isinstance(node.operand.op, ast.Pow)
+                and isinstance(node.operand.left, ast.Constant)
+                and node.operand.left.value == 2
+                and isinstance(node.operand.right, ast.Constant)
+                and node.operand.right.value == 63
+            ):
+                return
+            if isinstance(node, ast.Constant):
+                if isinstance(node.value, bool):
+                    return
+                if not isinstance(node.value, (int, float)):
+                    raise TypeError("only numeric and boolean constants are allowed")
+                if isinstance(node.value, int) and not -(2**63) <= node.value <= 2**63 - 1:
+                    raise ValueError("64-bit integer overflow")
+                if isinstance(node.value, float) and not math.isfinite(node.value):
+                    raise ValueError("non-finite constant")
+                return
+            if isinstance(node, ast.Name):
+                if allowed_names is not None and node.id not in allowed_names:
+                    raise ValueError(f"unknown variable {node.id}")
+                return
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+                walk(node.operand, depth + 1)
+                return
+            if isinstance(node, ast.BinOp) and type(node.op) in SafeExpression.BIN:
+                walk(node.left, depth + 1)
+                walk(node.right, depth + 1)
+                return
+            if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in SafeExpression.CMP:
+                walk(node.left, depth + 1)
+                walk(node.comparators[0], depth + 1)
+                return
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "iif"
+                and len(node.args) == 3
+                and not node.keywords
+            ):
+                for arg in node.args:
+                    walk(arg, depth + 1)
+                return
+            raise ValueError("expression syntax is not allowed")
+
+        walk(tree.body, 0)
+
+    @staticmethod
     def _check(value: object) -> object:
         if isinstance(value, int) and not isinstance(value, bool) and not -(2**63) <= value <= 2**63 - 1:
             raise CalculationOverflowError("64-bit integer overflow")
