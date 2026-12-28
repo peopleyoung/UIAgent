@@ -1,0 +1,10 @@
+fastapi==0.168.5
+uvicorn==0.58.0
+pydantic==2.14.4
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+a2ui-core==0.10.0
+a2ui-agent-sdk==0.15.0
+httpx==0.29.0
+python-multipart==0.0.37
+websockets==17.4

@@ -1,3 +1,1 @@
-from .tcp_server import TcpServer, decode_line, route_message
-
-__all__ = ["TcpServer", "decode_line", "route_message"]
+"""通信层：数据队列、接收规则匹配与真实 TCP 服务端。"""

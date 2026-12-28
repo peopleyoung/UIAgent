@@ -1,0 +1,431 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://uiagent.local/catalogs/vision/catalog.json",
+  "protocolVersion": "1.0",
+  "title": "UIAgent Vision Catalog",
+  "description": "工业视觉看板组件集：12 列网格布局 + 图像/区域表/KPI/OK-NG 灯/文本/JSON/趋势/动作按钮。",
+  "catalogId": "https://uiagent.local/catalogs/vision/v1",
+  "instructions": "## 看板编排规则\n\n1. 画布根组件是 `BoardGrid`（id 必须是 `root`），`children` 列出所有卡片组件 id。\n2. 每张卡片是 9 个展示组件之一，必须带 `layout`（12 列网格，x/y 为左上角，w/h 为宽高，单位为列/行）。\n3. 卡片之间不得重叠：`x + w <= 12`，同一行内后一张卡片的 `x` 必须 >= 前一张的 `x + w`。\n4. 数据一律用 data model 绑定：`{\"@path\": \"/live/nodes/<nodeId>/outputs/<portId>\"}`，不要把实时数值写死成字面量。\n5. 图像类卡片用 `VisionImage`，`imageId` 绑定 `/live/nodes/<nodeId>/outputs/<portId>/imageId`，`imageUrl` 绑定 `/live/nodes/<nodeId>/outputs/<portId>/imageUrl`，`overlays` 绑定 `/live/nodes/<nodeId>/outputs/<portId>/overlays`，判定结果用 `verdict` 绑定同流程判定节点的 `/live/nodes/<nodeId>/outputs/ok_ng`，`status` 只用于执行异常提示。\n6. 组件 id 只能由字母、数字、下划线组成，且不能以数字开头（UAX #31）。\n7. 只允许使用本 catalog 定义的组件类型与属性，不要发明新组件。",
+  "$defs": {
+    "GridLayout": {
+      "type": "object",
+      "description": "卡片在 12 列网格中的位置与尺寸（列/行单位）。",
+      "properties": {
+        "x": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 11,
+          "description": "左上角列号（0 基）。"
+        },
+        "y": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "左上角行号（0 基）。"
+        },
+        "w": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12,
+          "description": "宽度（列）。"
+        },
+        "h": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24,
+          "description": "高度（行）。"
+        }
+      },
+      "required": [
+        "x",
+        "y",
+        "w",
+        "h"
+      ],
+      "additionalProperties": false
+    },
+    "Overlay": {
+      "type": "object",
+      "description": "图像叠加图元。",
+      "properties": {
+        "kind": {
+          "enum": [
+            "rect",
+            "polygon",
+            "point",
+            "label"
+          ],
+          "description": "图元类型。"
+        },
+        "x": {
+          "type": "number"
+        },
+        "y": {
+          "type": "number"
+        },
+        "w": {
+          "type": "number"
+        },
+        "h": {
+          "type": "number"
+        },
+        "points": {
+          "type": "array",
+          "description": "多边形或轮廓点集，每项为 [x, y]。",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "text": {
+          "type": "string",
+          "description": "标签文字。"
+        },
+        "tone": {
+          "enum": [
+            "ok",
+            "ng",
+            "info"
+          ],
+          "description": "配色语义。"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "components": {
+    "BoardGrid": {
+      "type": "object",
+      "description": "12 列网格看板容器，作为 surface 的根组件（id 必须为 root）。",
+      "properties": {
+        "component": {
+          "const": "BoardGrid"
+        },
+        "columns": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 24,
+          "default": 12,
+          "description": "网格列数，默认 12。"
+        },
+        "rowHeight": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 400,
+          "default": 96,
+          "description": "单行像素高度。"
+        },
+        "children": {
+          "$ref": "common_types.json#/$defs/ChildList",
+          "description": "卡片组件 id 列表，按视觉顺序排列。"
+        }
+      },
+      "required": [
+        "component",
+        "children"
+      ]
+    },
+    "VisionImage": {
+      "type": "object",
+      "description": "视觉图像卡片：显示节点某端口的图像，可叠加区域图元。",
+      "properties": {
+        "component": {
+          "const": "VisionImage"
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "卡片标题。"
+        },
+        "caption": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "卡片副标题/说明。"
+        },
+        "imageId": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "帧 id，通常绑定 /live/nodes/<nodeId>/outputs/<portId>/imageId。"
+        },
+        "imageUrl": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "帧 URL，通常绑定 /live/nodes/<nodeId>/outputs/<portId>/imageUrl。"
+        },
+        "overlays": {
+          "$ref": "common_types.json#/$defs/DynamicValue",
+          "description": "叠加图元数组，通常绑定 /live/nodes/<nodeId>/outputs/<portId>/overlays。"
+        },
+        "status": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "节点执行状态：ok/ng/error/unsupported/skipped/empty/idle；仅在 error 时驱动角标。"
+        },
+        "verdict": {
+          "$ref": "common_types.json#/$defs/DynamicValue",
+          "description": "检测判定：布尔或 OK/NG 字符串，通常绑定同流程判定节点的 /live/nodes/<nodeId>/outputs/ok_ng；为空表示没有判定结果。"
+        },
+        "showOverlays": {
+          "$ref": "common_types.json#/$defs/DynamicBoolean",
+          "description": "是否显示叠加图元。"
+        },
+        "layout": {
+          "$ref": "#/$defs/GridLayout"
+        }
+      },
+      "required": [
+        "component",
+        "title",
+        "imageId",
+        "layout"
+      ]
+    },
+    "RegionTable": {
+      "type": "object",
+      "description": "区域表格卡片：显示 regions 列表的 bbox/面积/质心。",
+      "properties": {
+        "component": {
+          "const": "RegionTable"
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "卡片标题。"
+        },
+        "rows": {
+          "$ref": "common_types.json#/$defs/DynamicValue",
+          "description": "区域数组，通常绑定 /live/nodes/<nodeId>/outputs/<portId>。"
+        },
+        "columns": {
+          "type": "array",
+          "description": "显示列，可选 id/area/bbox/centroid。",
+          "items": {
+            "type": "string",
+            "enum": [
+              "id",
+              "area",
+              "bbox",
+              "centroid"
+            ]
+          }
+        },
+        "maxRows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 20,
+          "description": "最多显示行数。"
+        },
+        "layout": {
+          "$ref": "#/$defs/GridLayout"
+        }
+      },
+      "required": [
+        "component",
+        "title",
+        "rows",
+        "layout"
+      ]
+    },
+    "KpiValue": {
+      "type": "object",
+      "description": "KPI 数值卡片。",
+      "properties": {
+        "component": {
+          "const": "KpiValue"
+        },
+        "label": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "指标名。"
+        },
+        "value": {
+          "$ref": "common_types.json#/$defs/DynamicValue",
+          "description": "数值，通常绑定 /live/globals/<name> 或 /live/nodes/<nodeId>/outputs/<portId>。"
+        },
+        "unit": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "单位。"
+        },
+        "subtext": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "补充说明。"
+        },
+        "tone": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "语义色：neutral/good/bad/warn。"
+        },
+        "layout": {
+          "$ref": "#/$defs/GridLayout"
+        }
+      },
+      "required": [
+        "component",
+        "label",
+        "value",
+        "layout"
+      ]
+    },
+    "OkNgLamp": {
+      "type": "object",
+      "description": "OK/NG 指示灯卡片。",
+      "properties": {
+        "component": {
+          "const": "OkNgLamp"
+        },
+        "label": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "指示灯名称。"
+        },
+        "value": {
+          "$ref": "common_types.json#/$defs/DynamicValue",
+          "description": "布尔值或 OK/NG 字符串。"
+        },
+        "subtext": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "补充说明。"
+        },
+        "layout": {
+          "$ref": "#/$defs/GridLayout"
+        }
+      },
+      "required": [
+        "component",
+        "label",
+        "value",
+        "layout"
+      ]
+    },
+    "TextValue": {
+      "type": "object",
+      "description": "文本卡片：显示字符串或多行文本。",
+      "properties": {
+        "component": {
+          "const": "TextValue"
+        },
+        "label": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "卡片标题。"
+        },
+        "text": {
+          "$ref": "common_types.json#/$defs/DynamicValue",
+          "description": "文本内容。"
+        },
+        "multiline": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否多行显示。"
+        },
+        "layout": {
+          "$ref": "#/$defs/GridLayout"
+        }
+      },
+      "required": [
+        "component",
+        "label",
+        "text",
+        "layout"
+      ]
+    },
+    "JsonValue": {
+      "type": "object",
+      "description": "JSON 卡片：树形/折叠展示任意 JSON 值。",
+      "properties": {
+        "component": {
+          "const": "JsonValue"
+        },
+        "label": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "卡片标题。"
+        },
+        "value": {
+          "$ref": "common_types.json#/$defs/DynamicValue",
+          "description": "任意 JSON 值。"
+        },
+        "maxDepth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "default": 3,
+          "description": "最大展开深度。"
+        },
+        "layout": {
+          "$ref": "#/$defs/GridLayout"
+        }
+      },
+      "required": [
+        "component",
+        "label",
+        "value",
+        "layout"
+      ]
+    },
+    "TrendChart": {
+      "type": "object",
+      "description": "趋势折线卡片：显示最近 N 次数值。",
+      "properties": {
+        "component": {
+          "const": "TrendChart"
+        },
+        "label": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "卡片标题。"
+        },
+        "values": {
+          "$ref": "common_types.json#/$defs/DynamicValue",
+          "description": "数值数组，通常绑定 /live/trends/<key>。"
+        },
+        "maxPoints": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 500,
+          "default": 60,
+          "description": "最多显示点数。"
+        },
+        "unit": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "单位。"
+        },
+        "layout": {
+          "$ref": "#/$defs/GridLayout"
+        }
+      },
+      "required": [
+        "component",
+        "label",
+        "values",
+        "layout"
+      ]
+    },
+    "ActionButton": {
+      "type": "object",
+      "description": "动作按钮卡片：触发白名单 action（flow.run / stats.reset / param.reset）。",
+      "properties": {
+        "component": {
+          "const": "ActionButton"
+        },
+        "label": {
+          "$ref": "common_types.json#/$defs/DynamicString",
+          "description": "按钮文字。"
+        },
+        "action": {
+          "$ref": "common_types.json#/$defs/Action",
+          "description": "A2UI action，event.name 必须在白名单内。"
+        },
+        "disabled": {
+          "$ref": "common_types.json#/$defs/DynamicBoolean",
+          "description": "是否禁用。"
+        },
+        "layout": {
+          "$ref": "#/$defs/GridLayout"
+        }
+      },
+      "required": [
+        "component",
+        "label",
+        "action",
+        "layout"
+      ]
+    }
+  },
+  "functions": {}
+}

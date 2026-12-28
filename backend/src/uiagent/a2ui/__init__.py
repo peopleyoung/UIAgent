@@ -1,4 +1,1 @@
-"""Offline A2UI 1.0 validation and deterministic rules generation."""
-from .validator import DocumentInvalid, validate_document
-
-__all__ = ["DocumentInvalid", "validate_document"]
+"""官方 A2UI 集成：自定义视觉 Catalog、协议消息、数据模型装配、严格校验与看板版本管理。"""

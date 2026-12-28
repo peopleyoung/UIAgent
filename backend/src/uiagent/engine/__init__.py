@@ -1,1 +1,1 @@
-"""Execution engine modules."""
+"""执行引擎：值序列化、帧缓存、DAG、节点执行与运行时调度。"""

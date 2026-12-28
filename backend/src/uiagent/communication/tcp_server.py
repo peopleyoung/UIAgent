@@ -1,221 +1,283 @@
+"""真实 asyncio TCP 服务端：行协议（\\n 结尾，兼容 \\r\\n），带连接数、空闲超时与行长上限。
+
+发送侧不再"每条消息直接往 socket 里塞"：每个连接有一个有界发送缓冲，由一个后台
+``_drain_task`` 统一写出。写入前先看 ``writer.is_closing()``，写失败或缓冲/传输层
+堆积超限的连接会被立刻摘掉并关闭，慢消费者不会让连接无限堆积，也不会把内存撑爆。
+"""
+
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from time import monotonic
 from typing import Any
 
-MAX_LINE = 64 * 1024
-MAX_CLIENTS = 8
-MAX_SEND_BUFFER = 256 * 1024
-MAX_QUEUED_MESSAGES = 4096
+logger = logging.getLogger(__name__)
+
+LineHandler = Callable[[str], Awaitable[None] | None]
+
+DEFAULT_OUTBOX_MAX_ITEMS = 256
+DEFAULT_MAX_WRITE_BUFFER_BYTES = 1 * 1024 * 1024
 
 
-def decode_line(data: bytes) -> str:
-    if len(data) > MAX_LINE:
-        raise ValueError("line exceeds 64 KiB")
-    return data.decode("utf-8")
+class _Connection:
+    """一条客户端连接：写出缓冲与对端信息。"""
+
+    __slots__ = ("writer", "peer", "outbox", "key")
+
+    def __init__(self, writer: asyncio.StreamWriter, peer: Any) -> None:
+        self.writer = writer
+        self.peer = peer
+        self.key = id(writer)
+        self.outbox: deque[bytes] = deque()
 
 
-def _strip_frame(text: str) -> str:
-    if text.endswith("\n"):
-        text = text[:-1]
-        text = text.removesuffix("\r")
-    return text
-
-
-def route_message(text: str, events: list[dict[str, Any]], triggers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    body = _strip_frame(text)
-    matches: list[dict[str, Any]] = []
-    for event in events:
-        fields = event.get("fields", [])
-        separator = str(event.get("separator", ","))
-        values = body.split(separator)
-        if len(values) != len(fields):
-            continue
-        valid_fields = True
-        named: dict[str, str] = {}
-        for index, field_spec in enumerate(fields):
-            start, length = int(field_spec.get("start", 0)), int(field_spec.get("length", 0))
-            if start != 0 or length != 0:
-                valid_fields = False
-                break
-            named[str(field_spec.get("name", f"in{index}"))] = values[index]
-        if not valid_fields:
-            continue
-        if not all(rule.get("op") == "equal" and named.get(str(rule.get("field"))) == str(rule.get("value", "")) for rule in event.get("rules", [])):
-            continue
-        event_id = event.get("id")
-        matches.extend(trigger for trigger in triggers if trigger.get("eventId") == event_id and str(trigger.get("command", "run-flow")) == "run-flow" and not trigger.get("action") and not trigger.get("parameter"))
-    unique: dict[str, dict[str, Any]] = {}
-    for trigger in matches:
-        key = str(trigger.get("id"))
-        unique[key] = trigger
-    return sorted(unique.values(), key=lambda item: (int(item.get("priority", 0)), str(item.get("id", ""))))
-
-
-@dataclass(slots=True)
-class _ClientSession:
-    writer: asyncio.StreamWriter
-    outbound: asyncio.Queue[bytes] = field(default_factory=lambda: asyncio.Queue(maxsize=MAX_QUEUED_MESSAGES))
-    pending_bytes: int = 0
-    closed: asyncio.Event = field(default_factory=asyncio.Event)
-    sender_task: asyncio.Task[None] | None = None
-
-
-@dataclass(slots=True)
 class TcpServer:
-    events: list[dict[str, Any]]
-    triggers: list[dict[str, Any]]
-    on_trigger: Callable[[dict[str, Any], str], Awaitable[str | bytes | None]] | None = None
-    host: str = "127.0.0.1"
-    port: int = 15088
-    server: asyncio.AbstractServer | None = None
-    max_clients: int = MAX_CLIENTS
-    idle_timeout: float = 300.0
-    communication_log: deque[dict[str, object]] = field(default_factory=lambda: deque(maxlen=1000))
-    _clients: set[asyncio.StreamWriter] = field(default_factory=set, init=False)
-    _clients_by_id: dict[str, asyncio.StreamWriter] = field(default_factory=dict, init=False)
-    _sessions: dict[asyncio.StreamWriter, _ClientSession] = field(default_factory=dict, init=False)
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        max_connections: int = 16,
+        idle_timeout_s: int = 300,
+        max_line_bytes: int = 65536,
+        ring_size: int = 200,
+        on_line: LineHandler | None = None,
+        outbox_max_items: int = DEFAULT_OUTBOX_MAX_ITEMS,
+        max_write_buffer_bytes: int = DEFAULT_MAX_WRITE_BUFFER_BYTES,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.max_connections = max_connections
+        self.idle_timeout_s = idle_timeout_s
+        self.max_line_bytes = max_line_bytes
+        self.on_line = on_line
+        self.outbox_max_items = max(1, int(outbox_max_items))
+        self.max_write_buffer_bytes = max(1, int(max_write_buffer_bytes))
+        self._server: asyncio.AbstractServer | None = None
+        self._bound_port = 0
+        self._connections: dict[int, _Connection] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._wake: asyncio.Event | None = None
+        self._drain_task: asyncio.Task | None = None
+        self._rx: deque[dict[str, Any]] = deque(maxlen=ring_size)
+        self._tx: deque[dict[str, Any]] = deque(maxlen=ring_size)
+        self._last_received: str | None = None
+        self._started_at: float | None = None
+        self._rejected = 0
+        self._errors = 0
+        self._dropped = 0
+        self._bind_error: str | None = None
 
-    async def start(self) -> asyncio.AbstractServer:
-        self.server = await asyncio.start_server(self._client, self.host, self.port, limit=MAX_LINE + 1)
-        return self.server
+    # ------------------------------------------------------------------ 生命周期
+
+    async def start(self) -> None:
+        if self._server is not None:
+            return
+        self._loop = asyncio.get_running_loop()
+        try:
+            self._server = await asyncio.start_server(
+                self._handle, self.host, self.port, limit=self.max_line_bytes + 4096
+            )
+        except OSError as exc:
+            self._bind_error = str(exc)
+            raise
+        self._bind_error = None
+        sockets = self._server.sockets or ()
+        if sockets:
+            self._bound_port = int(sockets[0].getsockname()[1])
+        self._started_at = time.time()
+        self._wake = asyncio.Event()
+        self._drain_task = asyncio.create_task(self._drain_loop())
+        logger.info("TCP 服务端已启动 %s:%s", self.host, self.bound_port)
+
+    @property
+    def bound_port(self) -> int:
+        """实际监听端口（配置为 0 时由内核分配）。"""
+        return self._bound_port or self.port
+
+    @property
+    def bind_error(self) -> str | None:
+        """最近一次绑定失败的原因；绑定成功后清空。"""
+        return self._bind_error
+
+    def set_bind_error(self, message: str | None) -> None:
+        self._bind_error = message
 
     async def stop(self) -> None:
-        await asyncio.gather(*(self._close_session(session) for session in tuple(self._sessions.values())), return_exceptions=True)
-        self._clients.clear()
-        self._clients_by_id.clear()
-        self._sessions.clear()
-        if self.server:
-            self.server.close()
-            await self.server.wait_closed()
-            self.server = None
+        drain = self._drain_task
+        self._drain_task = None
+        if drain is not None:
+            drain.cancel()
+            await asyncio.gather(drain, return_exceptions=True)
+        self._wake = None
+        for connection in list(self._connections.values()):
+            self._discard(connection)
+        self._connections.clear()
+        if self._server is None:
+            return
+        self._server.close()
+        await self._server.wait_closed()
+        self._server = None
+        self._started_at = None
 
-    def _log(self, **entry: object) -> None:
-        entry.setdefault("timestamp", monotonic())
-        self.communication_log.append(entry)
+    @property
+    def running(self) -> bool:
+        return self._server is not None
 
-    async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if len(self._clients) >= self.max_clients:
+    def connection_count(self) -> int:
+        return len(self._connections)
+
+    # ------------------------------------------------------------------ 连接处理
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        if len(self._connections) >= self.max_connections:
+            self._rejected += 1
             writer.close()
-            await writer.wait_closed()
             return
-        self._clients.add(writer)
-        client_id = str(id(writer))
-        self._clients_by_id[client_id] = writer
-        session = _ClientSession(writer)
-        self._sessions[writer] = session
-        session.sender_task = asyncio.create_task(self._send_loop(session))
-        times: deque[float] = deque()
+        connection = _Connection(writer, peer)
+        self._connections[connection.key] = connection
         try:
             while True:
-                read_task = asyncio.create_task(reader.readuntil(b"\n"))
-                closed_task = asyncio.create_task(session.closed.wait())
                 try:
-                    done, pending = await asyncio.wait(
-                        {read_task, closed_task}, timeout=self.idle_timeout, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    if not done:
-                        self._log(outcome="closed", errorCode="IDLE_TIMEOUT")
-                        return
-                    if closed_task in done:
-                        return
-                    data = read_task.result()
+                    raw = await asyncio.wait_for(reader.readuntil(b"\n"), timeout=self.idle_timeout_s)
                 except asyncio.IncompleteReadError:
-                    return
+                    break
+                except TimeoutError:
+                    logger.info("TCP 连接空闲超时：%s", peer)
+                    break
                 except asyncio.LimitOverrunError:
-                    self._log(outcome="rejected", errorCode="LINE_TOO_LONG")
-                    return
-                now = monotonic()
-                while times and now - times[0] >= 1:
-                    times.popleft()
-                if len(times) >= 50:
-                    self._log(outcome="rejected", errorCode="RATE_LIMIT")
-                    return
-                times.append(now)
-                if len(data) > MAX_LINE:
-                    self._log(outcome="rejected", errorCode="LINE_TOO_LONG")
-                    return
-                try:
-                    text = decode_line(data)
-                except UnicodeDecodeError:
-                    self._log(outcome="rejected", errorCode="INVALID_UTF8")
-                    return
-                for selected in route_message(text, self.events, self.triggers):
-                    trigger = {**selected, "_clientId": client_id}
-                    response = await self.on_trigger(trigger, text) if self.on_trigger else None
-                    if response is None:
-                        continue
-                    if not self._queue_payload(session, response):
-                        return
+                    self._errors += 1
+                    logger.warning("TCP 行长度超过上限，断开连接：%s", peer)
+                    break
+                except (ConnectionError, OSError):  # pragma: no cover - 对端直接断开
+                    break
+                if len(raw) > self.max_line_bytes:
+                    self._errors += 1
+                    logger.warning("TCP 行长度 %s 超过上限 %s，断开连接：%s", len(raw), self.max_line_bytes, peer)
+                    break
+                text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                await self._dispatch(text, source="socket", peer=peer)
         finally:
-            self._clients.discard(writer)
-            self._clients_by_id.pop(client_id, None)
-            self._sessions.pop(writer, None)
-            await self._close_session(session)
+            self._discard(connection)
 
-    async def _send_loop(self, session: _ClientSession) -> None:
+    def _discard(self, connection: _Connection) -> None:
+        """把连接从发送表里摘掉并关闭；重复调用无副作用。"""
+        self._connections.pop(connection.key, None)
+        connection.outbox.clear()
         try:
-            while True:
-                raw = await session.outbound.get()
-                session.pending_bytes -= len(raw)
-                session.writer.write(raw)
-                await session.writer.drain()
-                self._log(direction="send", byteCount=len(raw), outcome="sent")
-        except (ConnectionError, OSError, asyncio.CancelledError):
-            return
-
-    def _queue_payload(self, session: _ClientSession, payload: bytes | str) -> bool:
-        if session.closed.is_set() or session.writer.is_closing():
-            return False
-        raw = payload.encode("utf-8") if isinstance(payload, str) else payload
-        if not raw.endswith(b"\n"):
-            raw += b"\r\n"
-        buffered_bytes = session.pending_bytes + session.writer.transport.get_write_buffer_size()
-        if len(raw) > MAX_SEND_BUFFER or buffered_bytes + len(raw) > MAX_SEND_BUFFER or session.outbound.full():
-            self._log(outcome="closed", errorCode="SLOW_CLIENT")
-            session.closed.set()
-            session.writer.close()
-            return False
-        session.pending_bytes += len(raw)
-        session.outbound.put_nowait(raw)
-        return True
-
-    async def _close_session(self, session: _ClientSession) -> None:
-        session.closed.set()
-        session.writer.close()
-        task = session.sender_task
-        if task is not None and task is not asyncio.current_task() and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        try:
-            await session.writer.wait_closed()
-        except (ConnectionError, OSError):
+            connection.writer.close()
+        except Exception:  # pragma: no cover - 关闭异常
             pass
 
-    async def broadcast(self, payload: bytes | str, exclude: asyncio.StreamWriter | None = None) -> int:
-        sent = 0
-        for session in tuple(self._sessions.values()):
-            if session.writer is exclude:
-                continue
-            sent += int(self._queue_payload(session, payload))
-        return sent
+    async def _dispatch(self, text: str, *, source: str, peer: Any = None) -> None:
+        self._last_received = text
+        self._rx.append({"at": time.time(), "text": text, "source": source, "peer": str(peer) if peer else None})
+        if self.on_line is None:
+            return
+        try:
+            result = self.on_line(text)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception:  # pragma: no cover - 处理器异常不应断开连接
+            self._errors += 1
+            logger.exception("TCP 行处理失败：%r", text[:120])
 
-    async def send_to(self, client_id: str, payload: bytes | str) -> bool:
-        writer = self._clients_by_id.get(client_id)
-        if writer is None or writer.is_closing():
-            return False
-        session = self._sessions.get(writer)
-        return session is not None and self._queue_payload(session, payload)
+    async def simulate_receive(self, text: str) -> None:
+        """把一段文本当作收到的行注入处理链（用于联调与自测）。"""
+        await self._dispatch(text, source="simulated")
 
-    def is_connected(self, client_id: str) -> bool:
-        writer = self._clients_by_id.get(client_id)
-        session = self._sessions.get(writer) if writer is not None else None
-        return writer is not None and not writer.is_closing() and session is not None and not session.closed.is_set()
+    # ------------------------------------------------------------------ 发送
+
+    def broadcast(self, payload: bytes | str) -> int:
+        """把一条消息排进所有在线连接的发送缓冲，返回排入的连接数。
+
+        可以在任意线程调用；真正的写出由事件循环里的 ``_drain_task`` 完成。
+        """
+        data = payload.encode("utf-8") if isinstance(payload, str) else payload
+        connections = list(self._connections.values())
+        loop = self._loop
+        if loop is None or loop.is_closed() or not connections:
+            self._tx.append({"at": time.time(), "bytes": len(data), "recipients": 0, "text": _preview(data)})
+            return 0
+        for connection in connections:
+            try:
+                loop.call_soon_threadsafe(self._enqueue, connection, data)
+            except RuntimeError:  # pragma: no cover - 事件循环已关闭
+                self._dropped += 1
+        self._tx.append({"at": time.time(), "bytes": len(data), "recipients": len(connections), "text": _preview(data)})
+        return len(connections)
+
+    def _enqueue(self, connection: _Connection, data: bytes) -> None:
+        if connection.key not in self._connections:
+            return
+        if connection.writer.is_closing():
+            self._discard(connection)
+            return
+        if len(connection.outbox) >= self.outbox_max_items:
+            self._dropped += 1
+            logger.warning("TCP 连接发送缓冲已满，关闭慢消费者：%s", connection.peer)
+            self._discard(connection)
+            return
+        connection.outbox.append(data)
+        if self._wake is not None:
+            self._wake.set()
+
+    async def _drain_loop(self) -> None:
+        while True:
+            wake = self._wake
+            if wake is None:
+                return
+            await wake.wait()
+            wake.clear()
+            for connection in list(self._connections.values()):
+                self._flush(connection)
+
+    def _flush(self, connection: _Connection) -> None:
+        while connection.outbox:
+            writer = connection.writer
+            if writer.is_closing():
+                self._discard(connection)
+                return
+            transport = writer.transport
+            if transport is not None and transport.get_write_buffer_size() > self.max_write_buffer_bytes:
+                self._dropped += 1
+                logger.warning("TCP 连接传输层堆积超限，关闭慢消费者：%s", connection.peer)
+                self._discard(connection)
+                return
+            data = connection.outbox.popleft()
+            try:
+                writer.write(data)
+            except Exception:  # pragma: no cover - 连接已关闭
+                self._errors += 1
+                logger.warning("TCP 写入失败，移除连接：%s", connection.peer)
+                self._discard(connection)
+                return
+
+    def last_received(self) -> str | None:
+        return self._last_received
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "host": self.host,
+            "port": self.bound_port,
+            "bindError": self._bind_error,
+            "connections": len(self._connections),
+            "maxConnections": self.max_connections,
+            "rejected": self._rejected,
+            "dropped": self._dropped,
+            "errors": self._errors,
+            "startedAt": self._started_at,
+            "lastReceived": self._last_received,
+            "rx": list(self._rx)[-20:],
+            "tx": list(self._tx)[-20:],
+        }
+
+
+def _preview(data: bytes) -> str:
+    text = data.decode("utf-8", errors="replace")
+    return text if len(text) <= 200 else text[:197] + "..."

@@ -1,116 +1,102 @@
+name: uiagent-v2
+
 services:
   backend:
     build:
       context: .
-      dockerfile: docker/backend.Dockerfile
-      target: runtime
-    image: uiagent-backend:m4
+      dockerfile: backend/Dockerfile
+    image: uiagent-v2-backend:latest
+    container_name: uiagent-v2-backend
+    env_file:
+      - .env
     environment:
-      OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"
-      UIAGENT_START_TCP: "1"
-      UIAGENT_TCP_BIND_HOST: "0.0.0.0"
-      UIAGENT_TCP_BIND_PORT: "15088"
-      UIAGENT_IMAGE_ROOT: "/mnt/uiagent-images"
-      UIAGENT_ALLOWED_IMAGE_ROOTS: "/mnt/uiagent-images:/app/examples"
-      UIAGENT_LLM_ALLOW_LOOPBACK: "false"
-      UIAGENT_LLM_BASE_URL: ${UIAGENT_LLM_BASE_URL:-}
-      UIAGENT_LLM_API_KEY: ${UIAGENT_LLM_API_KEY:-}
-      UIAGENT_LLM_MODEL: ${UIAGENT_LLM_MODEL:-}
-      UIAGENT_LLM_TIMEOUT_SECONDS: ${UIAGENT_LLM_TIMEOUT_SECONDS:-50}
-      UIAGENT_AGENT_CHAT_TOTAL_TIMEOUT_SECONDS: ${UIAGENT_AGENT_CHAT_TOTAL_TIMEOUT_SECONDS:-105}
-      UIAGENT_LLM_MAX_TOKENS: ${UIAGENT_LLM_MAX_TOKENS:-2048}
-      UIAGENT_LLM_ALLOWED_HOSTS: ${UIAGENT_LLM_ALLOWED_HOSTS:-}
-      UIAGENT_DEV_USERNAME: ${UIAGENT_DEV_USERNAME:-}
-      UIAGENT_DEV_PASSWORD_SHA256: ${UIAGENT_DEV_PASSWORD_SHA256:-}
-      UIAGENT_DEV_ALLOWED_ROLES: ${UIAGENT_DEV_ALLOWED_ROLES:-operator}
-      UIAGENT_ADMIN_USERNAME: ${UIAGENT_ADMIN_USERNAME:-}
-      UIAGENT_ADMIN_PASSWORD: ${UIAGENT_ADMIN_PASSWORD:-}
-      UIAGENT_ADMIN_PASSWORD_SHA256: ${UIAGENT_ADMIN_PASSWORD_SHA256:-}
-      UIAGENT_ADMIN_DISPLAY_NAME: ${UIAGENT_ADMIN_DISPLAY_NAME:-}
-      UIAGENT_SESSION_SECURE: ${UIAGENT_SESSION_SECURE:-false}
-      UIAGENT_TRUSTED_PROXY_CIDRS: ${UIAGENT_TRUSTED_PROXY_CIDRS:-172.30.0.2/32}
-      UIAGENT_DATA_DIR: "/var/lib/uiagent/data"
+      UIAGENT_DATA_DIR: /data
+      UIAGENT_DB_PATH: /data/db/uiagent.db
+      UIAGENT_EXAMPLES_DIR: /app/examples
+      UIAGENT_IMAGE_ALLOWED_ROOTS: /data/images,/data/assets
+      UIAGENT_TCP_BIND_HOST: 0.0.0.0
+      UIAGENT_TCP_PORT: "${UIAGENT_TCP_PORT:-5000}"
+      UIAGENT_TCP_HOST_PORT: "${UIAGENT_TCP_HOST_PORT:-15088}"
+      UIAGENT_ALLOWED_ORIGINS: "${UIAGENT_ALLOWED_ORIGINS:-}"
+      UIAGENT_LLM_TIMEOUT_S: "${UIAGENT_LLM_TIMEOUT_S:-180}"
     ports:
-      - "${UIAGENT_HTTP_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_HTTP_PUBLISH_PORT:-8188}:8000"
-      - "${UIAGENT_TCP_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_TCP_PUBLISH_PORT:-15088}:15088"
-    read_only: true
-    tmpfs:
-      - /tmp
-    mem_limit: 1g
-    pids_limit: 256
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+      - "127.0.0.1:${UIAGENT_HTTP_HOST_PORT:-18188}:8000"
+      - "${UIAGENT_TCP_PUBLISH_HOST:-0.0.0.0}:${UIAGENT_TCP_HOST_PORT:-15088}:${UIAGENT_TCP_PORT:-5000}"
     volumes:
-      - uiagent-data:/var/lib/uiagent
-      - uiagent-assets:/var/lib/uiagent/assets
-      - "${UIAGENT_IMAGE_ROOT:-./assets}:/mnt/uiagent-images:ro"
-      - uiagent-logs:/var/log/uiagent
+      - uiagent-v2-data:/data
       - ./examples:/app/examples:ro
-    # Keep the backend address distinct from the frontend's fixed .2 proxy IP.
+      - "${UIAGENT_IMAGE_HOST_DIR:-./examples/sample-images}:/data/images:ro"
     networks:
-      uiagent-net:
-        ipv4_address: ${UIAGENT_BACKEND_CONTAINER_IP:-172.30.0.3}
+      - uiagent-v2-net
+    restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2)"]
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health', timeout=3)"
       interval: 10s
-      timeout: 3s
+      timeout: 5s
       retries: 5
+      start_period: 15s
+
   frontend:
     build:
       context: .
-      dockerfile: docker/frontend.Dockerfile
-      target: runtime
-    image: uiagent-frontend:m4
+      dockerfile: frontend/Dockerfile
+    image: uiagent-v2-frontend:latest
+    container_name: uiagent-v2-frontend
+    ports:
+      - "${UIAGENT_WEB_PUBLISH_HOST:-0.0.0.0}:${UIAGENT_WEB_HOST_PORT:-5188}:80"
     depends_on:
       backend:
         condition: service_healthy
-    ports:
-      - "${UIAGENT_FRONTEND_PUBLISH_HOST:-127.0.0.1}:${UIAGENT_FRONTEND_PUBLISH_PORT:-5188}:80"
-    read_only: true
-    tmpfs:
-      - /tmp:mode=1777
-      - /var/cache/nginx:mode=0777
-      - /var/run:mode=0777
-    mem_limit: 256m
-    pids_limit: 128
-    logging:
-      driver: json-file
-      options:
-        max-size: "5m"
-        max-file: "2"
     networks:
-      uiagent-net:
-        ipv4_address: ${UIAGENT_NGINX_CONTAINER_IP:-172.30.0.2}
+      - uiagent-v2-net
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
       interval: 10s
-      timeout: 3s
+      timeout: 5s
       retries: 5
+      start_period: 10s
+
   test:
     build:
       context: .
-      dockerfile: docker/backend.Dockerfile
-      target: test
-    image: uiagent-backend:m4-test
-    profiles: [test]
+      dockerfile: backend/Dockerfile.test
+    image: uiagent-v2-test:latest
+    container_name: uiagent-v2-test
+    profiles:
+      - test
     environment:
-      OPENCV_IO_MAX_IMAGE_PIXELS: "16777216"
-      PYTHONPATH: /app/backend/src
-    command: ["sh", "-c", "ruff check backend/src tests && mypy backend/src --strict --ignore-missing-imports && pytest -q -W error && cd frontend && npm run check"]
-    networks: [uiagent-net]
+      UIAGENT_DATA_DIR: /tmp/uiagent-test
+    volumes:
+      - ./examples:/app/examples:ro
+    networks:
+      - uiagent-v2-net
+    command: ["python", "-m", "pytest", "tests", "-o", "addopts=", "-q"]
+
+  test-web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile.test
+    image: uiagent-v2-test-web:latest
+    container_name: uiagent-v2-test-web
+    profiles:
+      - test
+    networks:
+      - uiagent-v2-net
+    command: ["sh", "-lc", "npm run typecheck && npm run test"]
+
 networks:
-  uiagent-net:
-    name: uiagent-net
+  uiagent-v2-net:
+    name: uiagent-v2-net
+    driver: bridge
     ipam:
       config:
-        - subnet: ${UIAGENT_COMPOSE_SUBNET:-172.30.0.0/24}
+        - subnet: 172.30.0.0/24
+
 volumes:
-  uiagent-data:
-    name: uiagent-data
-  uiagent-assets:
-    name: uiagent-assets
-  uiagent-logs:
-    name: uiagent-logs
+  uiagent-v2-data:
+    name: uiagent-v2-data

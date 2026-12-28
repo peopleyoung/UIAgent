@@ -1,360 +1,464 @@
+"""看板文档的严格校验：官方校验器不拒绝未知属性、布局越界与卡片重叠，这里补齐。
+
+传入 ``manifest`` 时还会做"活绑定"校验：``/live/...`` 路径指向的节点/端口/队列/全局变量/
+趋势必须真实存在，并且目标属性与端口 ``valueType`` 要相容（图像端口绑到 KPI ``value``、
+区域端口绑到 ``value`` 等一律报错）。文本与数值之间刻意放宽：``value``/``text`` 接受
+``string``/``number``/``integer``/``json``/``boolean``，前端自行格式化。
+"""
+
 from __future__ import annotations
 
-import copy
-import json
-import math
 import re
-from pathlib import Path
-from typing import Any, NoReturn
-from uuid import UUID
+from typing import Any
 
-from a2ui.core.validation.schema_validator import SchemaValidator
-from pydantic import ValidationError
+from .catalog import load_catalog_schema
 
-from .models import BindingSpec, ExecuteAction, ResetAction
+COMPONENT_ID = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+ENVELOPE_PROPS = {"id", "component", "@catalogId", "@accessibility", "@metadata"}
+ACTION_WHITELIST = {"flow.run", "stats.reset", "param.reset"}
+BINDABLE_PROPS = {"imageId", "imageUrl", "overlays", "rows", "values", "value", "text"}
+GRID_COLUMNS = 12
+GRID_MAX_ROWS = 24
 
-ROOT = Path(__file__).resolve().parents[4]
-SCHEMAS = ROOT / "schemas" / "a2ui"
-VISION = "https://indusmind.local/a2ui/catalogs/vision/v1/catalog.json"
-BASIC = "https://a2ui.org/catalogs/basic/v1/catalog.json"
-CATALOG: dict[str, Any] = json.loads((SCHEMAS / "vision.catalog.json").read_text())
-PROTOCOL: dict[str, Any] = json.loads((SCHEMAS / "protocol.schema.json").read_text())
+PORT_KEYS = {"inputs": "inputPorts", "outputs": "outputPorts", "intermediates": "intermediatePorts"}
 
-MAX_COMPONENTS = 32
-MAX_TOTAL_PROPS = 128
-MAX_BINDINGS = 64
-MAX_ACTIONS = 16
-MAX_PARAM_BINDINGS = 64
-MAX_TREE_DEPTH = 8
-
-BASIC_TEXT_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["id", "component", "@catalogId", "text"],
-    "properties": {
-        "id": CATALOG["$defs"]["ComponentId"],
-        "component": {"const": "Text"},
-        "@catalogId": {"const": BASIC},
-        "text": CATALOG["$defs"]["DynamicString"],
-    },
-    "$defs": CATALOG["$defs"],
+# 目标属性允许的端口类型；不在表里的属性只做存在性校验。
+PROP_TYPES: dict[str, frozenset[str]] = {
+    "imageId": frozenset({"image", "gray_image"}),
+    "imageUrl": frozenset({"image", "gray_image"}),
+    "overlays": frozenset({"image", "gray_image"}),
+    "verdict": frozenset({"boolean"}),
+    "rows": frozenset({"regions", "json"}),
+    "items": frozenset({"regions", "json"}),
+    "values": frozenset({"number", "integer", "json"}),
+    "value": frozenset({"boolean", "number", "integer", "string", "json"}),
+    "text": frozenset({"boolean", "number", "integer", "string", "json"}),
 }
 
-
-class DocumentInvalid(ValueError):
-    def __init__(self, code: str, path: str, message: str) -> None:
-        super().__init__(message)
-        self.code, self.path, self.message = code, path, message
+LIVE_STATIC_ROOTS = ("communication", "stats", "scheme", "continuous")
+GLOBAL_PARAM_KEYS = ("name", "global_variable")
 
 
-def reject(code: str, path: str, message: str) -> NoReturn:
-    raise DocumentInvalid(code, path, message)
+def _schema_components() -> dict[str, Any]:
+    return load_catalog_schema().get("components", {})
 
 
-def check_finite_numbers(value: Any, path: str = "") -> None:
-    if isinstance(value, bool):
-        return
-    if isinstance(value, float) and not math.isfinite(value):
-        reject("NON_FINITE_NUMBER", path or "/", "NaN and Infinity are not allowed")
-    elif isinstance(value, dict):
-        for k, v in value.items():
-            check_finite_numbers(v, f"{path}/{k}")
-    elif isinstance(value, list):
-        for i, v in enumerate(value):
-            check_finite_numbers(v, f"{path}/{i}")
-
-
-def schema_check(value: Any, schema: dict[str, Any], path: str, code: str) -> None:
-    errors = list(SchemaValidator(schema).iter_errors(value))
-    if errors:
-        error = min(errors, key=lambda e: str(list(e.absolute_path)))
-        absolute_path = list(error.absolute_path)
-        validator = str(getattr(error, "validator", ""))
-        validator_value = getattr(error, "validator_value", None)
-        detail = "value violates local schema"
-        if validator == "additionalProperties" and validator_value is False:
-            error_schema = getattr(error, "schema", {})
-            properties = error_schema.get("properties", {}) if isinstance(error_schema, dict) else {}
-            patterns = error_schema.get("patternProperties", {}) if isinstance(error_schema, dict) else {}
-            instance = getattr(error, "instance", None)
-            unexpected = []
-            if isinstance(instance, dict):
-                unexpected = [
-                    str(key)
-                    for key in instance
-                    if key not in properties
-                    and not any(re.search(pattern, str(key)) for pattern in patterns if isinstance(pattern, str))
-                ]
-            if unexpected:
-                unexpected.sort()
-                absolute_path.append(unexpected[0])
-                shown = ", ".join(repr(item[:80]) for item in unexpected[:5])
-                detail = f"unknown property {shown} is not allowed"
-            else:
-                detail = "object contains a property that is not allowed"
-        elif validator == "type":
-            instance = getattr(error, "instance", None)
-            if instance is None:
-                actual_type = "null"
-            elif isinstance(instance, bool):
-                actual_type = "boolean"
-            elif isinstance(instance, dict):
-                actual_type = "object"
-            elif isinstance(instance, list):
-                actual_type = "array"
-            elif isinstance(instance, str):
-                actual_type = "string"
-            elif isinstance(instance, int):
-                actual_type = "integer"
-            elif isinstance(instance, float):
-                actual_type = "number"
-            else:
-                actual_type = "unsupported"
-            expected_type = json.dumps(validator_value, ensure_ascii=True, separators=(",", ":"))[:120]
-            detail = f"expected type {expected_type}, received {actual_type}"
-        elif validator == "enum":
-            detail = "value is outside the allowed enum values " + json.dumps(validator_value, ensure_ascii=False, separators=(",", ":"))[:240]
-        elif validator == "const":
-            detail = "value does not match the required constant"
-        elif validator in {"minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "minLength", "maxLength", "minItems", "maxItems"}:
-            detail = f"value violates {validator} constraint ({validator_value})"
-        elif validator == "required":
-            missing = re.search(r"'([^']+)' is a required property", str(getattr(error, "message", "")))
-            detail = f"required property {missing.group(1)!r} is missing" if missing else "a required property is missing"
-        suffix = "/".join(str(p).replace("~", "~0").replace("/", "~1") for p in absolute_path)
-        reject(code, path + ("/" + suffix if suffix else ""), detail)
-
-
-def pointer(value: Any, path: str) -> Any:
-    if path in {"", "/"}:
-        return value
-    if not path.startswith("/"):
-        raise KeyError(path)
-    for part in path[1:].split("/"):
-        key = part.replace("~1", "/").replace("~0", "~")
-        if key in {"__proto__", "prototype", "constructor"}:
-            raise KeyError(path)
-        value = value[int(key)] if isinstance(value, list) else value[key]
-    return value
-
-
-def dynamic_paths(value: Any, path: str = "") -> list[tuple[str, str]]:
+def _iter_bindings(value: Any, path: str, errors: list[dict[str, Any]]) -> None:
     if isinstance(value, dict):
         if "@path" in value:
-            return [(path, value["@path"])]
-        return [(p, v) for k, child in value.items() for p, v in dynamic_paths(child, path + "/" + k)]
-    if isinstance(value, list):
-        return [(p, v) for i, child in enumerate(value) for p, v in dynamic_paths(child, path + "/" + str(i))]
-    return []
-
-
-def component_schema(kind: str) -> dict[str, Any]:
-    if kind in CATALOG["components"]:
-        return {**CATALOG["components"][kind], "$defs": CATALOG["$defs"]}
-    reject("COMPONENT_TYPE", "/component", "unknown component")
-    return {}
-
-
-def validate_component(component: dict[str, Any], model: dict[str, Any] | None = None) -> None:
-    check_finite_numbers(component)
-    kind = component.get("component", "")
-    catalog = component.get("@catalogId", VISION)
-    if catalog == BASIC:
-        # M2 exposes the safe local Text primitive from the basic catalog.
-        schema_check(component, BASIC_TEXT_SCHEMA, "", "CATALOG_SCHEMA")
-    elif catalog != VISION:
-        reject("CATALOG_UNKNOWN", "/@catalogId", "catalog is not allowed")
-    else:
-        schema_check(component, component_schema(kind), "", "CATALOG_SCHEMA")
-    resolved = copy.deepcopy(component)
-    if model is not None:
-        for prop_path, data_path in dynamic_paths(component):
-            try:
-                value = pointer(model, data_path)
-                parent, key = prop_path.rsplit("/", 1)
-                target = pointer(resolved, parent)
-                if isinstance(target, list):
-                    target[int(key)] = value
-                else:
-                    target[key] = value
-            except (KeyError, IndexError, TypeError, ValueError):
-                reject("BINDING_PATH", prop_path, "data path is missing")
-        if catalog == BASIC:
-            schema_check(resolved, BASIC_TEXT_SCHEMA, "", "BINDING_TYPE")
-        else:
-            schema_check(resolved, component_schema(kind), "", "BINDING_TYPE")
-    if kind == "VisionImageView":
-        url = resolved.get("imageUrl")
-        if isinstance(url, str) and url and not url.startswith("/api/v1/frames/"):
-            reject("UNSAFE_URL", "/imageUrl", "only local frame resources are allowed")
-        if isinstance(resolved.get("frameId"), str) and resolved["frameId"]:
-            try:
-                UUID(resolved["frameId"])
-            except ValueError:
-                reject("FRAME_ID", "/frameId", "frame id must be UUID")
-    if kind == "InspectionTable":
-        keys = [c["key"] for c in resolved["columns"]]
-        if len(set(keys)) != len(keys) or resolved["rowKey"] not in [*keys, "id"]:
-            reject("TABLE_COLUMNS", "/columns", "columns must be unique and include row key")
-    if kind == "TrendChart" and all(isinstance(resolved.get(k), (int, float)) for k in ("yMin", "yMax")) and resolved["yMin"] >= resolved["yMax"]:
-        reject("CHART_RANGE", "/yMin", "yMin must be less than yMax")
-
-
-def validate_document(document: dict[str, Any], binding_spec: dict[str, Any], manifest: dict[str, Any]) -> BindingSpec:
-    check_finite_numbers(document, "/a2uiDocument")
-    check_finite_numbers(binding_spec, "/bindingSpec")
-    schema_check(document, PROTOCOL, "/a2uiDocument", "PROTOCOL_SCHEMA")
-    if "createSurface" not in document:
-        reject("DOCUMENT_SURFACE", "/a2uiDocument", "saved document requires createSurface")
-    surface = document["createSurface"]
-    components = surface["components"]
-    model = surface["dataModel"]
-    if len(components) > MAX_COMPONENTS + 1:
-        reject("COMPONENT_LIMIT", "/a2uiDocument/createSurface/components", f"at most {MAX_COMPONENTS} visual components plus root allowed")
-    total_props = sum(len([k for k in c if k not in {"id", "component", "@catalogId"}]) for c in components)
-    if total_props > MAX_TOTAL_PROPS:
-        reject("PROPS_LIMIT", "/a2uiDocument/createSurface/components", f"total props exceeds {MAX_TOTAL_PROPS}")
-    by_id: dict[str, Any] = {}
-    for i, c in enumerate(components):
-        try:
-            validate_component(c, model)
-        except DocumentInvalid as exc:
-            raise DocumentInvalid(exc.code, f"/a2uiDocument/createSurface/components/{i}" + exc.path, exc.message) from exc
-        if c["id"] in by_id:
-            reject("DUPLICATE_COMPONENT", f"/components/{i}/id", "duplicate component id")
-        by_id[c["id"]] = c
-    if "root" not in by_id or by_id["root"]["component"] != "GridLayout":
-        reject("ROOT_REQUIRED", "/components", "root GridLayout is required")
-    seen = {"root"}
-
-    def visit(cid: str, depth: int) -> None:
-        if depth > MAX_TREE_DEPTH:
-            reject("TREE_DEPTH", f"/components/{cid}", f"component tree depth exceeds {MAX_TREE_DEPTH}")
-        grid = by_id[cid]
-        if grid["component"] != "GridLayout":
+            target = value.get("@path")
+            if not isinstance(target, str) or not target.startswith("/live/"):
+                errors.append(
+                    {"code": "BINDING_PATH_INVALID", "path": path, "message": f"绑定路径必须以 /live/ 开头：{target!r}"}
+                )
             return
-        items = grid["items"]
-        seen_in_grid: set[str] = set()
-        for i, item in enumerate(items):
-            child = item["componentId"]
-            if child in seen_in_grid or child not in by_id or child in seen:
-                reject("GRID_REFERENCE", f"/components/{cid}/items/{i}", "missing, duplicate or cyclic child")
-            seen_in_grid.add(child)
-            if item["x"] + item["w"] > grid["columns"] or item["y"] + item["h"] > grid["rows"]:
-                reject("GRID_BOUNDS", f"/components/{cid}/items/{i}", "grid item exceeds bounds")
-            for other in items[:i]:
-                if (
-                    item["x"] < other["x"] + other["w"]
-                    and other["x"] < item["x"] + item["w"]
-                    and item["y"] < other["y"] + other["h"]
-                    and other["y"] < item["y"] + item["h"]
-                ):
-                    reject("GRID_COLLISION", f"/components/{cid}/items/{i}", "grid items overlap")
-            seen.add(child)
-            visit(child, depth + 1)
+        if "@call" in value:
+            errors.append({"code": "FUNCTION_CALL_FORBIDDEN", "path": path, "message": "看板不允许渲染端函数调用"})
+            return
+        for key, item in value.items():
+            _iter_bindings(item, f"{path}.{key}", errors)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _iter_bindings(item, f"{path}[{index}]", errors)
 
-    visit("root", 1)
-    if seen != set(by_id):
-        reject("ORPHAN_COMPONENT", "/components", "every component must be reachable")
-    try:
-        spec = BindingSpec.model_validate(binding_spec)
-    except (ValidationError, ValueError) as exc:
-        reject("BINDING_SCHEMA", "/bindingSpec", "invalid binding specification")
-        raise AssertionError from exc
-    if len(spec.bindings) > MAX_BINDINGS:
-        reject("BINDING_LIMIT", "/bindingSpec/bindings", f"at most {MAX_BINDINGS} bindings allowed")
-    if len(spec.actions) > MAX_ACTIONS:
-        reject("ACTION_LIMIT", "/bindingSpec/actions", f"at most {MAX_ACTIONS} actions allowed")
-    if len(spec.paramBindings) > MAX_PARAM_BINDINGS:
-        reject("PARAM_BINDING_LIMIT", "/bindingSpec/paramBindings", f"at most {MAX_PARAM_BINDINGS} paramBindings allowed")
-    flow_ids = {f["uuid"] for f in manifest["flows"]}
-    nodes = {n["uuid"]: n for n in manifest["nodes"]}
-    param_binding_by_id = {p.id: p for p in spec.paramBindings}
-    read_index: dict[tuple[str, str], Any] = {}
-    for b in spec.bindings:
-        schema_check(b.componentId, CATALOG["$defs"]["ComponentId"], "/bindingSpec/bindings", "COMPONENT_ID")
-        node = nodes.get(b.source.nodeId)
-        port = next((p for p in node["outputPorts"] if p["portId"] == b.source.portId and p["readable"]), None) if node else None
-        if b.componentId not in by_id or not node or not port or node["flowId"] != b.source.flowId or b.source.schemeId != manifest["schemeId"]:
-            reject("BINDING_SOURCE", "/bindingSpec/bindings", "binding source is outside manifest")
-        allowed = (f"/flows/{b.source.flowId}/latest/", "/queues/", "/statistics/", "/communication/")
-        if not b.dataPath.startswith(allowed) or (b.dataPath.startswith("/queues/") and b.dataPath.split("/")[2] not in {q["uuid"] for q in manifest["queues"]}):
-            reject("BINDING_PATH", "/bindingSpec/bindings", "unsupported model path")
-        try:
-            value = pointer(model, b.dataPath)
-            prop = pointer(by_id[b.componentId], b.propPath)
-        except (KeyError, TypeError, IndexError):
-            reject("BINDING_PATH", "/bindingSpec/bindings", "missing model or property path")
-        if prop != {"@path": b.dataPath} or (b.componentId, b.propPath) in read_index:
-            reject("BINDING_MISMATCH", "/bindingSpec/bindings", "binding must uniquely match component property")
-        expected: type[Any] | tuple[type[Any], ...]
-        if b.valueType == "string":
-            expected = str
-        elif b.valueType == "number":
-            expected = (int, float)
-        elif b.valueType == "boolean":
-            expected = bool
-        elif b.valueType == "object":
-            expected = dict
+
+def _check_layout(component: dict[str, Any], comp_id: str, errors: list[dict[str, Any]]) -> dict[str, int] | None:
+    layout = component.get("layout")
+    if not isinstance(layout, dict):
+        errors.append({"code": "LAYOUT_MISSING", "componentId": comp_id, "message": "展示组件必须声明 layout"})
+        return None
+    values: dict[str, int] = {}
+    for key in ("x", "y", "w", "h"):
+        raw = layout.get(key)
+        if not isinstance(raw, int) or isinstance(raw, bool):
+            errors.append(
+                {"code": "LAYOUT_FIELD_INVALID", "componentId": comp_id, "message": f"layout.{key} 必须是整数：{raw!r}"}
+            )
+            return None
+        values[key] = raw
+    if not 0 <= values["x"] <= GRID_COLUMNS - 1:
+        errors.append(
+            {"code": "LAYOUT_OUT_OF_RANGE", "componentId": comp_id, "message": f"layout.x 越界：{values['x']}"}
+        )
+    if values["w"] < 1 or values["w"] > GRID_COLUMNS:
+        errors.append(
+            {"code": "LAYOUT_OUT_OF_RANGE", "componentId": comp_id, "message": f"layout.w 越界：{values['w']}"}
+        )
+    if values["x"] + values["w"] > GRID_COLUMNS:
+        errors.append(
+            {
+                "code": "LAYOUT_OUT_OF_RANGE",
+                "componentId": comp_id,
+                "message": f"x + w = {values['x'] + values['w']} 超过 {GRID_COLUMNS} 列",
+            }
+        )
+    if values["y"] < 0 or values["h"] < 1 or values["h"] > GRID_MAX_ROWS:
+        errors.append(
+            {
+                "code": "LAYOUT_OUT_OF_RANGE",
+                "componentId": comp_id,
+                "message": f"layout.y/h 越界：y={values['y']} h={values['h']}",
+            }
+        )
+    return values
+
+
+def _check_overlap(layouts: dict[str, dict[str, int]], errors: list[dict[str, Any]]) -> None:
+    items = sorted(layouts.items(), key=lambda item: (item[1]["y"], item[1]["x"]))
+    for i in range(len(items)):
+        id_a, a = items[i]
+        for j in range(i + 1, len(items)):
+            id_b, b = items[j]
+            overlap_x = a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"]
+            overlap_y = a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
+            if overlap_x and overlap_y:
+                errors.append({"code": "LAYOUT_OVERLAP", "componentId": id_a, "message": f"卡片 {id_a} 与 {id_b} 重叠"})
+
+
+# ------------------------------------------------------------------ 活绑定校验
+
+
+def _manifest_index(manifest: dict[str, Any]) -> dict[str, Any]:
+    nodes: dict[str, dict[tuple[str, str], str]] = {}
+    flows: set[str] = set()
+    queues: set[str] = set()
+    globals_: set[str] = set()
+    for flow in manifest.get("flows", []) or []:
+        if not isinstance(flow, dict):
+            continue
+        flow_id = flow.get("id")
+        if flow_id:
+            flows.add(str(flow_id))
+        for node in flow.get("nodes", []) or []:
+            if not isinstance(node, dict):
+                continue
+            node_id = node.get("id")
+            if not node_id:
+                continue
+            ports: dict[tuple[str, str], str] = {}
+            for direction, key in PORT_KEYS.items():
+                for port in node.get(key, []) or []:
+                    if not isinstance(port, dict) or not port.get("id"):
+                        continue
+                    ports[(direction, str(port["id"]))] = str(port.get("valueType") or "")
+            nodes[str(node_id)] = ports
+            for param in node.get("params", []) or []:
+                if not isinstance(param, dict) or str(param.get("key") or "") not in GLOBAL_PARAM_KEYS:
+                    continue
+                value = param.get("value")
+                if isinstance(value, str) and value.strip():
+                    globals_.add(value.strip())
+    for queue in manifest.get("queues", []) or []:
+        if not isinstance(queue, dict):
+            continue
+        for key in ("id", "name"):
+            value = queue.get(key)
+            if value:
+                queues.add(str(value))
+    for item in manifest.get("globals", []) or []:
+        if isinstance(item, dict) and item.get("name"):
+            globals_.add(str(item["name"]))
+    return {"nodes": nodes, "flows": flows, "queues": queues, "globals": globals_}
+
+
+def _collect_bindings(value: Any, prop: str, out: list[tuple[str, str]]) -> None:
+    if isinstance(value, dict):
+        if "@path" in value:
+            target = value.get("@path")
+            if isinstance(target, str):
+                out.append((prop, target))
+            return
+        for key, item in value.items():
+            _collect_bindings(item, key, out)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_bindings(item, prop, out)
+
+
+def _effective_type(port_type: str, suffix: list[str]) -> str:
+    if suffix:
+        head = suffix[0]
+        if head == "count":
+            return "number"
+        if head in ("items", "rows"):
+            return "regions"
+    return port_type
+
+
+def _check_live_binding(
+    comp_id: str, prop: str, target: str, index: dict[str, Any], errors: list[dict[str, Any]]
+) -> None:
+    segments = [item for item in target.split("/") if item]
+    if len(segments) < 2 or segments[0] != "live":
+        return
+    root = segments[1]
+
+    if root == "nodes":
+        if len(segments) < 3:
+            errors.append(
+                {"code": "BINDING_TARGET_MISSING", "componentId": comp_id, "message": f"绑定路径缺少节点 id：{target}"}
+            )
+            return
+        node_id = segments[2]
+        ports = index["nodes"].get(node_id)
+        if ports is None:
+            errors.append(
+                {
+                    "code": "BINDING_TARGET_MISSING",
+                    "componentId": comp_id,
+                    "message": f"绑定路径指向不存在的节点：{node_id}",
+                    "path": target,
+                }
+            )
+            return
+        if len(segments) >= 4 and segments[3] == "meta":
+            return
+        if len(segments) < 5:
+            errors.append(
+                {
+                    "code": "BINDING_TARGET_MISSING",
+                    "componentId": comp_id,
+                    "message": f"绑定路径缺少端口：{target}",
+                    "path": target,
+                }
+            )
+            return
+        direction, port_id = segments[3], segments[4]
+        if direction not in PORT_KEYS:
+            errors.append(
+                {
+                    "code": "BINDING_TARGET_MISSING",
+                    "componentId": comp_id,
+                    "message": f"绑定路径的方向必须是 inputs/outputs/intermediates：{target}",
+                    "path": target,
+                }
+            )
+            return
+        if (direction, port_id) not in ports:
+            errors.append(
+                {
+                    "code": "BINDING_TARGET_MISSING",
+                    "componentId": comp_id,
+                    "message": f"节点 {node_id} 没有 {direction} 端口 {port_id}",
+                    "path": target,
+                }
+            )
+            return
+        allowed = PROP_TYPES.get(prop)
+        if allowed is None:
+            return
+        port_type = _effective_type(ports[(direction, port_id)], segments[5:])
+        if port_type not in allowed:
+            errors.append(
+                {
+                    "code": "BINDING_TYPE_MISMATCH",
+                    "componentId": comp_id,
+                    "message": (
+                        f"属性 {prop} 不能绑定到类型为 {port_type or '未知'} 的端口 "
+                        f"{node_id}/{direction}/{port_id}（允许：{sorted(allowed)}）"
+                    ),
+                    "path": target,
+                    "prop": prop,
+                    "valueType": port_type,
+                }
+            )
+        return
+
+    if root == "queues":
+        if len(segments) < 3 or segments[2] not in index["queues"]:
+            errors.append(
+                {
+                    "code": "BINDING_TARGET_MISSING",
+                    "componentId": comp_id,
+                    "message": f"绑定路径指向不存在的数据队列：{target}",
+                    "path": target,
+                }
+            )
+        return
+
+    if root == "globals":
+        if len(segments) < 3 or segments[2] not in index["globals"]:
+            errors.append(
+                {
+                    "code": "BINDING_TARGET_MISSING",
+                    "componentId": comp_id,
+                    "message": f"绑定路径指向未声明的全局变量：{target}",
+                    "path": target,
+                }
+            )
+        return
+
+    if root == "trends":
+        key = segments[2] if len(segments) >= 3 else ""
+        kind, _, flow_id = key.partition(":")
+        if kind not in ("duration", "verdict") or flow_id not in index["flows"]:
+            errors.append(
+                {
+                    "code": "BINDING_TARGET_MISSING",
+                    "componentId": comp_id,
+                    "message": f"趋势绑定必须形如 /live/trends/(duration|verdict):<流程 id>：{target}",
+                    "path": target,
+                }
+            )
+        return
+
+    if root == "trendPoints":
+        flow_id = segments[2] if len(segments) >= 3 else ""
+        if flow_id not in index["flows"]:
+            errors.append(
+                {
+                    "code": "BINDING_TARGET_MISSING",
+                    "componentId": comp_id,
+                    "message": f"趋势点绑定指向不存在的流程：{target}",
+                    "path": target,
+                }
+            )
+        return
+
+    if root in LIVE_STATIC_ROOTS:
+        return
+
+    errors.append(
+        {
+            "code": "BINDING_PATH_UNKNOWN",
+            "componentId": comp_id,
+            "message": f"未知的 /live 绑定根：{target}",
+            "path": target,
+        }
+    )
+
+
+def validate_board(board: dict[str, Any], manifest: dict[str, Any] | None = None) -> dict[str, Any]:
+    """校验看板文档，返回 ``{ok, errors, warnings}``（不抛异常）。
+
+    传入 ``manifest`` 时额外校验 ``/live/...`` 绑定目标的存在性与类型相容性。
+    """
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    components = board.get("components")
+    if not isinstance(components, list) or not components:
+        return {"ok": False, "errors": [{"code": "COMPONENTS_EMPTY", "message": "components 不能为空"}], "warnings": []}
+
+    schema = _schema_components()
+    live_index = _manifest_index(manifest) if isinstance(manifest, dict) else None
+    by_id: dict[str, dict[str, Any]] = {}
+    for index, component in enumerate(components):
+        if not isinstance(component, dict):
+            errors.append({"code": "COMPONENT_INVALID", "path": f"components[{index}]", "message": "组件必须是对象"})
+            continue
+        comp_id = component.get("id")
+        if not isinstance(comp_id, str) or not COMPONENT_ID.match(comp_id):
+            errors.append(
+                {
+                    "code": "COMPONENT_ID_INVALID",
+                    "path": f"components[{index}].id",
+                    "message": f"组件 id 必须是 UAX#31 标识符：{comp_id!r}",
+                }
+            )
+            continue
+        if comp_id in by_id:
+            errors.append({"code": "COMPONENT_ID_DUPLICATE", "componentId": comp_id, "message": "组件 id 重复"})
+            continue
+        by_id[comp_id] = component
+
+        comp_type = component.get("component")
+        spec = schema.get(comp_type) if isinstance(comp_type, str) else None
+        if spec is None:
+            errors.append(
+                {
+                    "code": "COMPONENT_UNKNOWN",
+                    "componentId": comp_id,
+                    "message": f"catalog 未定义组件类型：{comp_type!r}",
+                }
+            )
+            continue
+        allowed = set(spec.get("properties", {})) | ENVELOPE_PROPS
+        for key in component:
+            if key not in allowed:
+                errors.append(
+                    {"code": "PROP_UNKNOWN", "componentId": comp_id, "message": f"组件 {comp_type} 未声明属性 {key}"}
+                )
+        for required in spec.get("required", []):
+            if required not in component:
+                errors.append(
+                    {
+                        "code": "PROP_REQUIRED",
+                        "componentId": comp_id,
+                        "message": f"组件 {comp_type} 缺少必填属性 {required}",
+                    }
+                )
+        for key, value in component.items():
+            if key in BINDABLE_PROPS and not (isinstance(value, dict) and "@path" in value):
+                warnings.append(
+                    {
+                        "code": "LITERAL_VALUE",
+                        "componentId": comp_id,
+                        "message": f'属性 {key} 使用字面量，实时数据应使用 {{"@path": ...}} 绑定',
+                    }
+                )
+        _iter_bindings(component, f"components[{index}]", errors)
+        if live_index is not None:
+            collected: list[tuple[str, str]] = []
+            for key, value in component.items():
+                _collect_bindings(value, key, collected)
+            for prop, target in collected:
+                _check_live_binding(comp_id, prop, target, live_index, errors)
+
+        if comp_type == "ActionButton":
+            action = component.get("action")
+            event = action.get("event") if isinstance(action, dict) else None
+            name = event.get("name") if isinstance(event, dict) else None
+            if name not in ACTION_WHITELIST:
+                errors.append(
+                    {
+                        "code": "ACTION_NOT_ALLOWED",
+                        "componentId": comp_id,
+                        "message": f"action.event.name 必须在白名单 {sorted(ACTION_WHITELIST)} 内：{name!r}",
+                    }
+                )
+
+    roots = [comp_id for comp_id in by_id if comp_id == "root"]
+    if len(roots) != 1:
+        errors.append({"code": "ROOT_MISSING", "message": "必须且只能有一个 id 为 root 的组件"})
+    else:
+        root = by_id["root"]
+        if root.get("component") != "BoardGrid":
+            errors.append({"code": "ROOT_TYPE_INVALID", "componentId": "root", "message": "root 必须是 BoardGrid"})
+        children = root.get("children")
+        if not isinstance(children, list):
+            errors.append(
+                {"code": "ROOT_CHILDREN_INVALID", "componentId": "root", "message": "BoardGrid.children 必须是 id 数组"}
+            )
         else:
-            expected = list
-        if not (value is None and b.nullable) and (not isinstance(value, expected) or b.valueType == "number" and isinstance(value, bool)):
-            reject("BINDING_TYPE", "/bindingSpec/bindings", "model value does not match declared type")
-        read_index[(b.componentId, b.propPath)] = b
-    for c in components:
-        for prop, _ in dynamic_paths(c):
-            prop_value = pointer(c, prop)
-            param_path = prop_value.get("@path") if isinstance(prop_value, dict) else None
-            if (c["id"], prop) not in read_index and not any(p.componentId == c["id"] and p.dataPath == param_path for p in spec.paramBindings):
-                reject("BINDING_MISSING", "/bindingSpec", "dynamic property requires binding")
-    for a in spec.actions:
-        if a.componentId not in by_id:
-            reject("ACTION_SOURCE", "/bindingSpec/actions", "action references missing component")
-        if isinstance(a, ExecuteAction) and not set(a.scope.flowIds) <= flow_ids:
-            reject("ACTION_SCOPE", "/bindingSpec/actions", "action exceeds manifest flow scope")
-        if isinstance(a, ResetAction):
-            if a.target.flowId and a.target.flowId not in flow_ids:
-                reject("RESET_TARGET", "/bindingSpec/actions", "reset target flowId is outside manifest")
-            if a.target.nodeId:
-                target_node = nodes.get(a.target.nodeId)
-                if target_node is None or target_node["flowId"] != a.target.flowId:
-                    reject("RESET_TARGET", "/bindingSpec/actions", "reset target nodeId is outside manifest")
-            if a.bindingId is not None:
-                pb = param_binding_by_id.get(a.bindingId)
-                if pb is None or pb.componentId != a.componentId:
-                    reject("RESET_BINDING", "/bindingSpec/actions", "reset bindingId must reference a paramBinding on the same component")
-                if a.target.flowId and pb.flowId != a.target.flowId:
-                    reject("RESET_TARGET", "/bindingSpec/actions", "reset target flowId does not match paramBinding")
-                if a.target.nodeId and pb.nodeId != a.target.nodeId:
-                    reject("RESET_TARGET", "/bindingSpec/actions", "reset target nodeId does not match paramBinding")
-    for c in components:
-        if c["component"] == "TriggerButton":
-            action = next((a for a in spec.actions if isinstance(a, ExecuteAction) and a.componentId == c["id"] and a.actionName == "trigger.run"), None)
-            if action is None or set(c["flowIds"]) != set(action.scope.flowIds):
-                reject("ACTION_BINDING", "/bindingSpec/actions", "trigger action requires exact flow scope")
-            if c.get("confirm") is not True and action.confirm is not True:
-                reject("ACTION_CONFIRM", "/bindingSpec/actions", "trigger actions require confirmation")
-            action_payload = c.get("action")
-            event_payload = action_payload.get("event") if isinstance(action_payload, dict) else None
-            context_payload = event_payload.get("context") if isinstance(event_payload, dict) else None
-            tid = context_payload.get("triggerId") if isinstance(context_payload, dict) else None
-            trigger = next((t for t in manifest["triggers"] if t["uuid"] == tid), None)
-            if not trigger or set(trigger["targetFlowIds"]) != set(c["flowIds"]):
-                reject("TRIGGER_UUID", "/action/event/context", "trigger UUID and scope must match manifest")
-    for p in spec.paramBindings:
-        node = nodes.get(p.nodeId)
-        meta: dict[str, Any] | None = next((v for v in node["parameters"] if v["key"] == p.parameterKey), None) if node else None
-        if meta is None:
-            reject("PARAMETER_BINDING", "/bindingSpec/paramBindings", "parameter is not present in manifest")
-        if p.componentId not in by_id or not node or node["flowId"] != p.flowId or not meta["writable"] or meta["type"] != p.valueType or meta["applies"] != p.apply or meta["previewable"] != p.previewable:
-            reject("PARAMETER_BINDING", "/bindingSpec/paramBindings", "parameter is outside writable manifest")
-        for key in ("minimum", "maximum", "step", "enum"):
-            if getattr(p, key) != meta.get(key):
-                reject("PARAMETER_RANGE", "/bindingSpec/paramBindings", "parameter range must match manifest")
-        controls = [v for c in components if c["id"] == p.componentId for v in c.get("parameters", []) if v["bindingId"] == p.id]
-        if len(controls) != 1:
-            reject("PARAMETER_CONTROL", "/bindingSpec/paramBindings", "parameter requires exactly one control")
-        control = controls[0]
-        if any(control.get(k) != meta.get(m) for k, m in (("min", "minimum"), ("max", "maximum"), ("step", "step"), ("enum", "enum"))) or control["readOnly"]:
-            reject("PARAMETER_RANGE", "/parameters", "control range must match manifest")
-    return spec
+            for child in children:
+                if child not in by_id:
+                    errors.append(
+                        {
+                            "code": "CHILD_MISSING",
+                            "componentId": "root",
+                            "message": f"children 引用了不存在的组件 {child!r}",
+                        }
+                    )
+            referenced = set(children)
+            for comp_id in by_id:
+                if comp_id == "root":
+                    continue
+                if comp_id not in referenced:
+                    errors.append(
+                        {
+                            "code": "COMPONENT_UNREACHABLE",
+                            "componentId": comp_id,
+                            "message": "组件未被 root.children 引用",
+                        }
+                    )
+
+    layouts: dict[str, dict[str, int]] = {}
+    for comp_id, component in by_id.items():
+        if component.get("component") == "BoardGrid":
+            continue
+        layout = _check_layout(component, comp_id, errors)
+        if layout is not None:
+            layouts[comp_id] = layout
+    _check_overlap(layouts, errors)
+
+    return {"ok": not errors, "errors": errors, "warnings": warnings}

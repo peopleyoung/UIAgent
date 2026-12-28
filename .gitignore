@@ -1,13 +1,22 @@
-.venv/
+# Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 测试与工具缓存
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-backend/.coverage
-coverage.xml
+
+# 运行数据与本地密钥
+data/
+*.db
+*.db-journal
+.env
+
+# 构建产物
 dist/
-frontend/node_modules/
 build/
-*.egg-info/
-test-results/
+node_modules/
