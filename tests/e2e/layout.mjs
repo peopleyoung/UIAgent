@@ -1,7 +1,7 @@
-// 布局与结构验收：按 主机 × 视口 检查 R3 精简 B 的页面骨架、拓扑、看板与生产模式。
+// 布局与结构验收：按 主机 × 视口 检查 页面骨架、固定看板与生产模式。
 import fs from 'node:fs';
 import path from 'node:path';
-import { Checker, assert, launchBrowser, openPage, parseArgs, parseViewport, writeReport } from './lib.mjs';
+import { Checker, assert, assertBoardFits, launchBrowser, openPage, parseArgs, parseViewport, writeReport } from './lib.mjs';
 
 const args = parseArgs({ base: 'http://localhost:5188', viewport: '1920x1080', shots: '', report: '' });
 const viewport = parseViewport(args.viewport);
@@ -11,7 +11,6 @@ const label = `${base} @ ${viewport.width}x${viewport.height}`;
 
 function shotName(kind) {
   const width = viewport.width;
-  if (kind === 'topology') return width === 1920 ? 'm2-topology-1920.png' : `m2-${width}-topology.png`;
   if (kind === 'board') return `m2-board-${width}.png`;
   if (kind === 'prod') return width === 1920 ? 'm2-prod-1920.png' : `m2-${width}-prod.png`;
   return `m2-${width}-${kind}.png`;
@@ -88,69 +87,24 @@ await checker.check('顶栏不含实时数据文案', async () => {
   return { checked: forbidden.length };
 });
 
-await checker.check('拓扑页签默认激活且整页无纵向滚动', async () => {
-  const info = await page.evaluate(() => ({
-    active: document.querySelector('[data-testid="tab-topology"]').className.includes('is-active'),
-    scrollHeight: document.documentElement.scrollHeight,
-    innerHeight: window.innerHeight,
-  }));
-  assert(info.active, '默认页签不是流程拓扑预览');
-  assert(info.scrollHeight <= info.innerHeight + 1, `scrollHeight ${info.scrollHeight} > innerHeight ${info.innerHeight}`);
-  return info;
-});
-
-await checker.check('拓扑：4 条泳道 / 51 个节点卡片且互不重叠', async () => {
-  const info = await page.evaluate(() => {
-    const lanes = [...document.querySelectorAll('[data-lane-id]')];
-    const nodes = [...document.querySelectorAll('[data-node-id]')];
-    const rects = nodes.map((node) => node.getBoundingClientRect());
-    let overlap = 0;
-    for (let i = 0; i < rects.length; i += 1) {
-      for (let j = i + 1; j < rects.length; j += 1) {
-        const a = rects[i];
-        const b = rects[j];
-        if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) overlap += 1;
-      }
-    }
-    return {
-      lanes: lanes.map((lane) => lane.dataset.laneId),
-      nodes: nodes.length,
-      overlap,
-      visible: rects.filter((rect) => rect.width > 0 && rect.height > 0).length,
-    };
-  });
-  assert(info.lanes.length === 4, `泳道数应为 4，实际 ${info.lanes.length}`);
-  assert(info.nodes === 51, `节点卡片应为 51，实际 ${info.nodes}`);
-  assert(info.overlap === 0, `节点卡片重叠 ${info.overlap} 对`);
-  assert(info.visible === 51, `只有 ${info.visible} 个节点卡片可见`);
-  return { lanes: info.lanes.length, nodes: info.nodes, overlap: info.overlap };
-});
-
-await checker.check('默认缩放下节点文字不小于 11px', async () => {
-  const info = await page.evaluate(() => {
-    const canvas = document.querySelector('.topology-canvas');
-    const zoom = Number(canvas.dataset.zoom ?? '1');
-    const fontSize = parseFloat(getComputedStyle(document.querySelector('.topo-node-name')).fontSize);
-    return { zoom, fontSize, effective: Number((zoom * fontSize).toFixed(2)) };
-  });
-  assert(info.effective >= 11, `有效字号 ${info.effective}px < 11px`);
-  return info;
-});
-
-const topologyShot = await shot(page, 'topology');
-
-await checker.check('切换到可视化看板：卡片渲染且整页无纵向滚动', async () => {
-  await page.click('[data-testid="tab-board"]');
+await checker.check('默认直接展示看板，固定画布与整页都无纵向滚动', async () => {
   await page.waitForSelector('[data-card-id]', { timeout: 15000 });
-  const info = await page.evaluate(() => ({
-    cards: document.querySelectorAll('[data-card-id]').length,
-    scrollHeight: document.documentElement.scrollHeight,
-    innerHeight: window.innerHeight,
-    grid: document.querySelector('.board-grid')?.style.gridTemplateColumns ?? '',
-  }));
-  assert(info.cards > 0, '看板没有卡片');
-  assert(info.grid.includes('repeat(12'), `网格列不是 12 列：${info.grid}`);
-  assert(info.scrollHeight <= info.innerHeight + 1, `scrollHeight ${info.scrollHeight} > innerHeight ${info.innerHeight}`);
+  const info = await assertBoardFits(page);
+  assert(info.cards === 11, `默认看板应有 11 张卡片，实际 ${info.cards}`);
+  assert(await page.locator('.board-grid[data-columns="12"]').count() === 1, '看板应为 12 列');
+  assert(await page.locator('.center .tabs, .topology').count() === 0, '仍有中央页签或拓扑视图');
+  assert(await page.locator('.board-toolbar [data-testid="open-comm"]').count() === 1, '工具栏缺少队列与通信');
+  const picker = page.getByTestId('param-node-select');
+  assert(await picker.locator('optgroup').count() === 4, '示例配方应有 4 个流程分组');
+  assert(await picker.locator('optgroup option').count() === 51, '示例配方应有 51 个节点');
+  const canvas = page.getByTestId('board-scroll');
+  await canvas.hover({ position: { x: 5, y: 5 } });
+  await page.mouse.wheel(0, 600);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert(await canvas.evaluate((el) => el.scrollTop === 0 && window.scrollY === 0), '滚轮使看板或页面滚动');
+  await page.click('[data-testid="open-comm"]');
+  await page.waitForSelector('[data-testid="comm-drawer"]');
+  await page.click('[data-testid="comm-drawer"] button:has-text("关闭")');
   return info;
 });
 
@@ -166,7 +120,7 @@ await checker.check('生产监控：只有生产页面，没有编排 chrome', a
   await page.waitForTimeout(600);
   const info = await page.evaluate(() => ({
     chrome: document.querySelectorAll(
-      '[data-testid="topbar"], [data-testid="orchestration-page"], .tabs, .side, [data-testid="tab-board"], [data-testid="open-comm"]',
+      '[data-testid="topbar"], [data-testid="orchestration-page"], .side, [data-testid="open-comm"]',
     ).length,
     statusHeight: Math.round(document.querySelector('[data-testid="prod-status"]').getBoundingClientRect().height),
     notPublished: document.querySelectorAll('[data-testid="prod-not-published"]').length,
@@ -183,6 +137,7 @@ await checker.check('生产监控：只有生产页面，没有编排 chrome', a
   } else {
     assert(info.version.startsWith('已发布 v'), `版本徽标异常：${info.version}`);
     assert(info.cards > 0, '生产页没有卡片');
+    await assertBoardFits(page, 'prod-board');
   }
   assert(info.scrollHeight <= info.innerHeight + 1, `scrollHeight ${info.scrollHeight} > innerHeight ${info.innerHeight}`);
   return info;
@@ -211,6 +166,8 @@ await checker.check('返回编排后恢复编排页面', async () => {
   await page.waitForSelector('[data-testid="orchestration-page"]', { timeout: 15000 });
   const ok = await page.evaluate(() => document.querySelectorAll('[data-testid="production-page"]').length === 0);
   assert(ok, '生产页面没有卸载');
+  await page.waitForSelector('[data-testid="board-scroll"] [data-card-id]');
+  await assertBoardFits(page);
   return { back: true };
 });
 
@@ -235,7 +192,7 @@ await browser.close();
 const summary = checker.summary();
 summary.viewport = viewport;
 summary.base = base;
-summary.screenshots = { topology: topologyShot, board: boardShot, prod: prodShot };
+summary.screenshots = { board: boardShot, prod: prodShot };
 writeReport(args.report, summary);
 console.log(`\n${label}: ${summary.passed} 通过 / ${summary.failed} 失败`);
 process.exit(summary.failed === 0 ? 0 : 1);

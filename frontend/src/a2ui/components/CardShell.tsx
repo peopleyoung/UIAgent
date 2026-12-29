@@ -54,6 +54,7 @@ export function CardShell({ title, subtitle, layout, className, children }: Card
     const origin = effective;
     const startX = event.clientX;
     const startY = event.clientY;
+    // 每次按下读取最新网格，单次拖动始终以起点的行高换算总位移，避免预览压缩反复改变落点。
     const { columns, colWidth, rowHeight, gap } = metricsRef.current;
     let active = false;
     let current: GridLayout | null = null;

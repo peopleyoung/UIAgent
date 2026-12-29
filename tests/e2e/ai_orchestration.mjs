@@ -2,7 +2,7 @@
 // 每条指令都断言：走大模型通道、校验通过、画布 DOM 与草稿一致（被删卡片必须真正消失）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { Checker, assert, launchBrowser, openPage, parseArgs, parseViewport, writeReport, apiJson } from './lib.mjs';
+import { Checker, assert, assertBoardFits, launchBrowser, openPage, parseArgs, parseViewport, writeReport, apiJson } from './lib.mjs';
 
 const args = parseArgs({
   base: 'http://localhost:5188',
@@ -227,7 +227,6 @@ page.on('dialog', (dialog) => {
   dialog.accept().catch(() => {});
 });
 
-await page.click('[data-testid="tab-board"]');
 await page.click('[data-testid="side-tab-ai"]');
 await waitFor(async () => {
   const ids = await domCardIds(page);
@@ -269,6 +268,7 @@ for (const item of INSTRUCTIONS) {
       `画布与草稿不一致：DOM=${domIds.join(',')} 草稿=${draftIds.join(',')}`,
     );
     assertNoOverlap(after);
+    await assertBoardFits(page);
 
     const detail = item.verify(before, after, result);
     const screenshot = await shot(page, `ai-${item.id}.png`);

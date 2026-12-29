@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { A2uiMessage, BoardComponent, BoardDocument, LiveModel } from '../api/types';
 import { CATALOG_ID } from '../a2ui/catalog';
 import { BoardSurface } from '../a2ui/boardSurface';
@@ -54,6 +54,8 @@ function setup(components: BoardComponent[] = COMPONENTS) {
     surface,
     draft: boardDoc(components),
     busy: false,
+    operatorCount: 4,
+    onOpenComm: vi.fn(),
     onCommitLayout: vi.fn(),
     onOpenEditor: vi.fn(),
     onJumpToNode: vi.fn(),
@@ -69,12 +71,32 @@ function card(id: string): HTMLElement {
   return document.querySelector(`[data-card-id="${id}"]`) as HTMLElement;
 }
 
+function observeBoard() {
+  let notify: (height: number) => void;
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(private readonly callback: ResizeObserverCallback) {}
+    observe(target: Element) {
+      if (!target.classList.contains('board-scroll')) return;
+      notify = (height) => {
+        this.callback([{ target, contentRect: { height: height - 20 } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+      };
+    }
+    disconnect() {}
+  });
+  return (height: number) => act(() => notify(height));
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 describe('BoardTab', () => {
   it('渲染官方 surface 的卡片并统计卡片数', () => {
     setup();
+    expect(document.querySelector('.board-grid')).toHaveAttribute('data-row-height', '96');
     expect(screen.getByText('产品总数')).toBeInTheDocument();
     expect(screen.getByText('12')).toBeInTheDocument();
-    expect(screen.getByText('2 张卡片 · 12 列网格')).toBeInTheDocument();
+    expect(screen.getByText('2 张卡片 · 12 列网格 · 已注册 4 个算子')).toBeInTheDocument();
     expect(document.querySelectorAll('[data-card-id]').length).toBe(2);
   });
 
@@ -157,5 +179,56 @@ describe('BoardTab', () => {
     });
 
     expect(props.onCommitLayout).toHaveBeenCalledWith('kpi_total', { x: 0, y: 0, w: 9, h: 5 });
+  });
+
+  it('按画布可用高度计算固定行高，并将移动预览的最大行计入行高', () => {
+    const resize = observeBoard();
+    const props = setup();
+    resize(500);
+    const grid = document.querySelector('.board-grid') as HTMLElement;
+    expect(grid.dataset.rowHeight).toBe('71');
+
+    const head = card('kpi_total').querySelector('.card-head') as HTMLElement;
+    act(() => {
+      head.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+      window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 10, clientY: 600 }));
+    });
+
+    const placeholder = document.querySelector('.board-placeholder') as HTMLElement;
+    expect(placeholder).not.toBeNull();
+    expect(placeholder.style.gridRow).toBe('8 / span 2');
+    expect(grid.dataset.rowHeight).toBe('44');
+    // 预览压缩后，相同指针位置不能继续向下漂移。
+    fireEvent(window, new MouseEvent('pointermove', { clientX: 10, clientY: 600 }));
+    fireEvent.pointerUp(window);
+    expect(props.onCommitLayout).toHaveBeenCalledWith('kpi_total', { x: 0, y: 7, w: 6, h: 2 });
+
+    const handle = card('kpi_total').querySelector('.card-resize') as HTMLElement;
+    act(() => {
+      handle.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+      window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 10, clientY: 600 }));
+    });
+    expect(card('kpi_total').style.gridRow).toBe('1 / span 9');
+    expect(grid.dataset.rowHeight).toBe('44');
+    fireEvent.pointerUp(window);
+    expect(props.onCommitLayout).toHaveBeenLastCalledWith('kpi_total', { x: 0, y: 0, w: 6, h: 9 });
+  });
+
+  it('上移最底部卡片时保留原位行数，画布尺寸改变时按上下限重新计算', () => {
+    const resize = observeBoard();
+    setup(COMPONENTS.map((item) => item.id === 'img_1' ? { ...item, layout: { x: 6, y: 3, w: 6, h: 6 } } : item));
+    const grid = document.querySelector('.board-grid') as HTMLElement;
+    resize(500);
+    expect(grid.dataset.rowHeight).toBe('44');
+    const head = card('img_1').querySelector('.card-head') as HTMLElement;
+    fireEvent(head, new MouseEvent('pointerdown', { bubbles: true, button: 0, clientY: 180 }));
+    fireEvent(window, new MouseEvent('pointermove', { clientY: 18 }));
+    expect((document.querySelector('.board-placeholder') as HTMLElement).style.gridRow).toBe('1 / span 6');
+    expect(grid.dataset.rowHeight).toBe('44');
+    fireEvent.pointerUp(window);
+    resize(200);
+    expect(grid.dataset.rowHeight).toBe('16');
+    resize(1000);
+    expect(grid.dataset.rowHeight).toBe('96');
   });
 });

@@ -122,8 +122,33 @@ export async function openPage(browser, base, viewport) {
 
   await page.goto(base, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-testid="orchestration-page"]', { timeout: 30000 });
-  await page.waitForSelector('[data-node-id]', { timeout: 30000 });
+  await page.waitForSelector('[data-testid="board-scroll"] .board-grid', { state: 'attached', timeout: 30000 });
   return { context, page, pageErrors, consoleErrors, badResponses, sockets };
+}
+
+/** 网格外的滚动条和卡片的实际位置都要检查，避免 overflow:hidden 掩盖越界。 */
+export async function assertBoardFits(page, testId = 'board-scroll') {
+  const info = await page.getByTestId(testId).evaluate((canvas) => {
+    const bounds = canvas.getBoundingClientRect();
+    const rects = [...canvas.querySelectorAll('[data-card-id]')].map((card) => card.getBoundingClientRect());
+    const clipped = rects.filter((r) => !r.width || !r.height || r.left < bounds.left ||
+      r.right > bounds.right || r.top < bounds.top || r.bottom > bounds.bottom);
+    const overlap = rects.some((a, i) => rects.slice(i + 1).some((b) =>
+      a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom));
+    return {
+      cards: rects.length,
+      clipped: clipped.length,
+      overlap,
+      scrollHeight: canvas.scrollHeight,
+      clientHeight: canvas.clientHeight,
+      pageHeight: document.documentElement.scrollHeight,
+      viewportHeight: document.documentElement.clientHeight,
+    };
+  });
+  assert(info.clientHeight > 0 && info.scrollHeight <= info.clientHeight, `画布高度异常 ${JSON.stringify(info)}`);
+  assert(info.pageHeight <= info.viewportHeight, `整页溢出 ${JSON.stringify(info)}`);
+  assert(!info.clipped && !info.overlap, `卡片越界或重叠 ${JSON.stringify(info)}`);
+  return info;
 }
 
 export function writeReport(path, payload) {

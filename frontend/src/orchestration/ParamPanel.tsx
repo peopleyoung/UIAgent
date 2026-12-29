@@ -8,6 +8,7 @@ import { DIRECTION_LABELS, type PortDirection } from './boardModel';
 export interface ParamPanelProps {
   nodeId: string | null;
   manifest: Manifest | null;
+  onSelectNode: (nodeId: string | null) => void;
   onAddPortToBoard: (nodeId: string, direction: PortDirection, port: PortSpec) => void;
   onEditPortOnCanvas: (nodeId: string, direction: PortDirection, port: PortSpec) => void;
   onChanged: () => void;
@@ -51,17 +52,63 @@ function scopeSummary(result: NodeParamsResult): string {
   return runSummary(result.run);
 }
 
-export function ParamPanel({ nodeId, manifest, onAddPortToBoard, onEditPortOnCanvas, onChanged }: ParamPanelProps) {
+export function ParamPanel({ nodeId, manifest, onSelectNode, ...actions }: ParamPanelProps) {
+  const node = findNode(manifest, nodeId);
+  const [rerunScope, setRerunScope] = useState<ParamScope>('flow');
+  return (
+    <div className="param-panel">
+      <label className="param-node-picker">
+        <span>节点</span>
+        <select
+          aria-label="选择节点"
+          data-testid="param-node-select"
+          value={nodeId ?? ''}
+          onChange={(event) => onSelectNode(event.target.value || null)}
+        >
+          <option value="">选择节点</option>
+          {manifest?.flows.map((flow) => (
+            <optgroup key={flow.id} label={flow.name}>
+              {flow.nodes.map((flowNode) => (
+                <option key={flowNode.id} value={flowNode.id}>
+                  {flowNode.displayName || flowNode.id}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+      </label>
+      {node ? (
+        <NodeParameters
+          key={node.id}
+          node={node}
+          rerunScope={rerunScope}
+          setRerunScope={setRerunScope}
+          {...actions}
+        />
+      ) : (
+        <div className="panel-empty">从上方选择节点，可查看参数与端口契约。</div>
+      )}
+    </div>
+  );
+}
+
+type NodeParametersProps = Pick<ParamPanelProps, 'onAddPortToBoard' | 'onEditPortOnCanvas' | 'onChanged'> & {
+  node: ManifestNode;
+  rerunScope: ParamScope;
+  setRerunScope: (scope: ParamScope) => void;
+};
+
+/** 按节点隔离表单状态，切换后旧请求的响应不会覆盖新节点。 */
+function NodeParameters({ node, rerunScope, setRerunScope, onAddPortToBoard, onEditPortOnCanvas, onChanged }: NodeParametersProps) {
+  const nodeId = node.id;
   const toast = useToast();
-  const node = useMemo(() => findNode(manifest, nodeId), [manifest, nodeId]);
   const [params, setParams] = useState<NodeParams | null>(null);
   const [values, setValues] = useState<Record<string, unknown>>({});
   const [baseline, setBaseline] = useState<Record<string, unknown>>({});
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
-  const [sourceOverride, setSourceOverride] = useState<string | null>(null);
-  const [rerunScope, setRerunScope] = useState<ParamScope>('flow');
+  const [sourceOverride, setSourceOverride] = useState(node.sourceOverride);
 
   const load = useCallback(async (id: string) => {
     setLoading(true);
@@ -81,18 +128,12 @@ export function ParamPanel({ nodeId, manifest, onAddPortToBoard, onEditPortOnCan
   }, [toast]);
 
   useEffect(() => {
-    if (!nodeId) {
-      setParams(null);
-      setValues({});
-      setBaseline({});
-      return;
-    }
     void load(nodeId);
   }, [nodeId, load]);
 
   useEffect(() => {
-    setSourceOverride(node?.sourceOverride ?? null);
-  }, [node]);
+    setSourceOverride(node.sourceOverride);
+  }, [node.sourceOverride]);
 
   const dirtyKeys = useMemo(() => {
     if (!params) return [];
@@ -100,7 +141,7 @@ export function ParamPanel({ nodeId, manifest, onAddPortToBoard, onEditPortOnCan
   }, [params, values, baseline]);
 
   const save = async (scope: ParamScope) => {
-    if (!nodeId || !params) return;
+    if (!params) return;
     const payload: Record<string, unknown> = {};
     for (const key of dirtyKeys) payload[key] = values[key];
     if (Object.keys(payload).length === 0) {
@@ -121,7 +162,6 @@ export function ParamPanel({ nodeId, manifest, onAddPortToBoard, onEditPortOnCan
   };
 
   const reset = async () => {
-    if (!nodeId) return;
     setBusy(true);
     try {
       await api.resetNodeParams(nodeId);
@@ -135,22 +175,14 @@ export function ParamPanel({ nodeId, manifest, onAddPortToBoard, onEditPortOnCan
     }
   };
 
-  if (!nodeId) {
-    return (
-      <div className="panel-empty">
-        在左侧拓扑或看板中点击一个节点，这里会显示它的参数与端口契约。
-      </div>
-    );
-  }
-
   return (
-    <div className="param-panel">
+    <>
       <div className="panel-node-head">
         <div>
-          <div className="panel-node-name">{node?.displayName ?? params?.displayName ?? nodeId}</div>
-          <div className="panel-node-op">{node?.opId ?? params?.opId ?? ''}</div>
+          <div className="panel-node-name">{node.displayName || nodeId}</div>
+          <div className="panel-node-op">{node.opId}</div>
         </div>
-        {node && !node.supported ? <span className="topo-badge">未支持算子</span> : null}
+        {!node.supported ? <span className="node-unsupported">未支持算子</span> : null}
       </div>
 
       {loading ? <div className="muted">正在读取参数…</div> : null}
@@ -216,7 +248,7 @@ export function ParamPanel({ nodeId, manifest, onAddPortToBoard, onEditPortOnCan
         </div>
       ) : null}
 
-      {node?.opId === 'indusmind.image-load' ? (
+      {node.opId === 'indusmind.image-load' ? (
         <section className="panel-section">
           <h4>图像来源</h4>
           <div className="source-current" data-testid="source-current">
@@ -255,34 +287,32 @@ export function ParamPanel({ nodeId, manifest, onAddPortToBoard, onEditPortOnCan
         </button>
       </div>
 
-      {node ? (
-        <section className="panel-section">
-          <h4>端口契约</h4>
-          {DIRECTIONS.map((direction) => {
-            const ports = direction === 'inputs' ? node.inputPorts : direction === 'outputs' ? node.outputPorts : node.intermediatePorts;
-            return (
-              <div key={direction} className="port-group" data-testid={`ports-${direction}`}>
-                <div className="port-group-title">{DIRECTION_LABELS[direction]}（{ports.length}）</div>
-                {ports.length === 0 ? <div className="muted">无</div> : null}
-                {ports.map((port) => (
-                  <div key={port.id} className="port-row">
-                    <span className="port-name">{port.label || port.id}</span>
-                    <span className="port-type">{port.valueType}</span>
-                    <button type="button" className="port-add" onClick={() => onAddPortToBoard(node.id, direction, port)}>
-                      + 加到看板
-                    </button>
-                    <button type="button" className="port-edit" onClick={() => onEditPortOnCanvas(node.id, direction, port)}>
-                      在画布编辑
-                    </button>
-                  </div>
-                ))}
-              </div>
-            );
-          })}
-        </section>
-      ) : null}
+      <section className="panel-section">
+        <h4>端口契约</h4>
+        {DIRECTIONS.map((direction) => {
+          const ports = direction === 'inputs' ? node.inputPorts : direction === 'outputs' ? node.outputPorts : node.intermediatePorts;
+          return (
+            <div key={direction} className="port-group" data-testid={`ports-${direction}`}>
+              <div className="port-group-title">{DIRECTION_LABELS[direction]}（{ports.length}）</div>
+              {ports.length === 0 ? <div className="muted">无</div> : null}
+              {ports.map((port) => (
+                <div key={port.id} className="port-row">
+                  <span className="port-name">{port.label || port.id}</span>
+                  <span className="port-type">{port.valueType}</span>
+                  <button type="button" className="port-add" onClick={() => onAddPortToBoard(node.id, direction, port)}>
+                    + 加到看板
+                  </button>
+                  <button type="button" className="port-edit" onClick={() => onEditPortOnCanvas(node.id, direction, port)}>
+                    在画布编辑
+                  </button>
+                </div>
+              ))}
+            </div>
+          );
+        })}
+      </section>
 
-      {browsing && nodeId ? (
+      {browsing ? (
         <AssetBrowserModal
           nodeId={nodeId}
           currentPath={sourceOverride}
@@ -293,6 +323,6 @@ export function ParamPanel({ nodeId, manifest, onAddPortToBoard, onEditPortOnCan
           }}
         />
       ) : null}
-    </div>
+    </>
   );
 }

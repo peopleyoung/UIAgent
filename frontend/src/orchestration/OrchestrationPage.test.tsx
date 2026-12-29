@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
 import { clientId } from '../api/clientId';
 import type { A2uiMessage, BoardComponent, BoardDocument, LiveModel } from '../api/types';
 import { CATALOG_ID } from '../a2ui/catalog';
@@ -25,6 +26,7 @@ vi.mock('../api/client', async (importOriginal) => {
       ...actual.api,
       schemesCurrent: () => schemesCurrent(),
       manifest: () => manifest(),
+      nodeParams: async (nodeId: string) => ({ nodeId, schema: [], overrides: {}, recipeParams: {} }),
       operators: () => operators(),
       state: () => state(),
       board: () => board(),
@@ -96,8 +98,6 @@ function renderPage(rightTab: 'params' | 'ai' = 'params') {
   render(
     <ToastProvider>
       <OrchestrationPage
-        tab="board"
-        onTabChange={vi.fn()}
         rightTab={rightTab}
         onRightTabChange={vi.fn()}
         selectedNodeId={null}
@@ -139,6 +139,40 @@ beforeEach(() => {
   aiBoard.mockReset();
   saveDraft.mockResolvedValue({ board: boardDoc(BASE), validation: { ok: true, errors: [], warnings: [] }, revision: 1 });
   publish.mockResolvedValue({ version: 3, board: boardDoc(BASE), validation: { ok: true, errors: [], warnings: [] } });
+});
+
+describe('编排入口与节点联动', () => {
+  it('默认显示可视化看板，并在看板工具栏保留队列与通信入口', async () => {
+    render(<App />);
+    await waitFor(() => expect(card('kpi_total')).not.toBeNull());
+
+    expect(screen.queryByTestId('tab-topology')).not.toBeInTheDocument();
+    expect(screen.queryByText('流程拓扑预览')).not.toBeInTheDocument();
+    const openComm = screen.getByTestId('open-comm');
+    expect(openComm.closest('.board-toolbar')).not.toBeNull();
+    await act(async () => {
+      fireEvent.click(openComm);
+    });
+    expect(screen.getByTestId('comm-drawer')).toBeInTheDocument();
+  });
+
+  it('从 AI 编排点击卡片 ⚙ 后选中绑定节点并加载参数', async () => {
+    const node = {
+      id: 'n1', displayName: '探针节点', supported: true,
+      inputPorts: [], outputPorts: [], intermediatePorts: [],
+    };
+    manifest.mockResolvedValue({ flows: [{ id: 'flow', name: '检测', nodes: [node] }] });
+    board.mockResolvedValue({ draft: boardDoc(WITH_PROBE), published: null, updatedAt: 0, versions: [] });
+    boardMessages.mockResolvedValue({ messages: messages(WITH_PROBE) });
+    render(<App />);
+    await waitFor(() => expect(card('probe')).not.toBeNull());
+    fireEvent.click(screen.getByTestId('side-tab-ai'));
+    expect(screen.queryByTestId('param-node-select')).toBeNull();
+    fireEvent.click(card('probe')!.querySelector('[aria-label="节点参数"]')!);
+    expect(await screen.findByTestId('param-form')).toBeInTheDocument();
+    expect(screen.getByTestId('side-tab-params')).toHaveClass('is-active');
+    expect(screen.getByTestId('param-node-select')).toHaveValue('n1');
+  });
 });
 
 describe('OrchestrationPage 草稿同步', () => {

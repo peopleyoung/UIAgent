@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Checker, assert, launchBrowser, openPage, parseArgs, parseViewport, writeReport, apiJson } from './lib.mjs';
+import { Checker, assert, assertBoardFits, launchBrowser, openPage, parseArgs, parseViewport, writeReport, apiJson } from './lib.mjs';
 
 const args = parseArgs({
   base: 'http://localhost:5188',
@@ -131,6 +131,15 @@ const checker = new Checker(label);
 const browser = await launchBrowser();
 const { page, context, pageErrors, consoleErrors, badResponses } = await openPage(browser, base, viewport);
 
+async function selectNode(nodeId) {
+  await page.waitForFunction(
+    (id) => [...(document.querySelector('[data-testid="param-node-select"]')?.options ?? [])].some((option) => option.value === id),
+    nodeId,
+    { timeout: 30000 },
+  );
+  await page.selectOption('[data-testid="param-node-select"]', nodeId);
+}
+
 let aiFailure = null;
 page.on('dialog', (dialog) => {
   dialog.accept().catch(() => {});
@@ -158,8 +167,8 @@ assert(visionCard, '默认看板里没有绑定焊接面区域显示的 VisionIm
 const visionPortId = boundOutputPort(visionCard, regionNode.id);
 assert(visionPortId, 'VisionImage 卡片没有绑定到输出端口');
 
-await checker.check('点击拓扑节点「二值化」→ 参数面板出现 threshold', async () => {
-  await page.locator('.topo-node', { hasText: '二值化' }).first().click();
+await checker.check('通过节点下拉框选择「二值化」→ 参数面板出现 threshold', async () => {
+  await selectNode(binarizationNode.id);
   await page.waitForSelector('[data-testid="param-form"]');
   await page.waitForSelector('#param-threshold');
   const info = await page.evaluate(() => ({
@@ -188,7 +197,6 @@ await checker.check('修改参数并「应用并重跑」→ 产生新运行', a
 
 let paramImageShot = null;
 await checker.check('重跑后看板图像切到新 imageId 且 naturalWidth > 0', async () => {
-  await page.click('[data-testid="tab-board"]');
   await page.waitForSelector(`[data-card-id="${visionCard.id}"]`);
   await page.waitForFunction(
     ({ id, previous }) => {
@@ -215,8 +223,7 @@ await checker.check('重跑后看板图像切到新 imageId 且 naturalWidth > 0
 });
 
 await checker.check('「重置」→ 参数恢复配方默认值', async () => {
-  await page.click('[data-testid="tab-topology"]');
-  await page.locator('.topo-node', { hasText: '二值化' }).first().click();
+  await selectNode(binarizationNode.id);
   await page.waitForSelector('#param-threshold');
   await page.click('.panel-actions.is-sticky button:has-text("重置")');
   const params = await waitFor(async () => {
@@ -235,7 +242,7 @@ await checker.check('「重置」→ 参数恢复配方默认值', async () => {
 });
 
 await checker.check('图像目录浏览弹窗 → 选择目录后写回节点来源', async () => {
-  await page.locator('.topo-node', { hasText: '图像加载' }).first().click();
+  await selectNode(imageLoadNode.id);
   await page.waitForSelector('[data-testid="source-current"]');
   await page.click('button:has-text("选择图像目录")');
   await page.waitForSelector('[data-testid="asset-root"]');
@@ -272,8 +279,7 @@ await checker.check('端口「+ 加到看板」→ 新卡片出现并落库', as
   }, 20000);
   addedCardId = after;
   await page.waitForSelector(`[data-card-id="${addedCardId}"]`);
-  const tab = await page.evaluate(() => document.querySelector('[data-testid="tab-board"]').className);
-  assert(tab.includes('is-active'), '添加后没有切到看板页签');
+  await assertBoardFits(page);
   return { cardId: addedCardId, total: before.length + 1 };
 });
 
@@ -298,17 +304,6 @@ async function gridMetrics() {
   });
 }
 
-async function scrollCardToTop(cardId) {
-  await page.evaluate((id) => {
-    const container = document.querySelector('.board-scroll');
-    const card = document.querySelector(`[data-card-id="${id}"]`);
-    const containerRect = container.getBoundingClientRect();
-    const rect = card.getBoundingClientRect();
-    container.scrollTop += rect.top - containerRect.top - 24;
-  }, cardId);
-  await sleep(200);
-}
-
 async function dragHandle(cardId, selector, dx, dy, offsetX = 24) {
   const handle = page.locator(`[data-card-id="${cardId}"] ${selector}`);
   const box = await handle.boundingBox();
@@ -330,7 +325,6 @@ await checker.check('拖拽卡片 → 占位与行列徽标 → 去抖保存后�
 
   let plan = null;
   for (const card of candidates) {
-    await scrollCardToTop(card.id);
     const metrics = await gridMetrics();
     const box = await page.locator(`[data-card-id="${card.id}"] .card-head`).boundingBox();
     const startX = box.x + Math.min(24, box.width / 2);
@@ -352,7 +346,6 @@ await checker.check('拖拽卡片 → 占位与行列徽标 → 去抖保存后�
   assert(plan, '没有找到可用的空位执行拖拽');
 
   movedCardId = plan.card.id;
-  await scrollCardToTop(movedCardId);
   await dragHandle(movedCardId, '.card-head', plan.dx, plan.dy);
 
   const during = await page.evaluate((id) => ({
@@ -369,6 +362,7 @@ await checker.check('拖拽卡片 → 占位与行列徽标 → 去抖保存后�
     const now = layoutOf((await boardState()).draft, movedCardId);
     return now && now.x === expected.x && now.y === expected.y ? now : null;
   }, 15000);
+  await assertBoardFits(page);
   return { cardId: movedCardId, badge: during.badge, layout: saved };
 });
 
@@ -400,7 +394,6 @@ await checker.check('缩放卡片 → 尺寸变化并落库', async () => {
   }
   assert(plan, '没有可用的缩放方向');
 
-  await scrollCardToTop(movedCardId);
   const metrics = await gridMetrics();
   const dx = plan.dw * (metrics.colWidth + metrics.gap);
   const dy = plan.dh * (metrics.rowHeight + metrics.gap);
@@ -416,6 +409,7 @@ await checker.check('缩放卡片 → 尺寸变化并落库', async () => {
     const now = layoutOf((await boardState()).draft, movedCardId);
     return now && now.w === plan.w && now.h === plan.h ? now : null;
   }, 15000);
+  await assertBoardFits(page);
   return { cardId: movedCardId, badge, layout: saved };
 });
 
@@ -430,7 +424,6 @@ await checker.check('✎ 修改标题 → 保存后刷新仍然生效', async ()
   assert(shown.trim() === title, `卡片标题未更新：${shown}`);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await page.waitForSelector('[data-testid="orchestration-page"]');
-  await page.click('[data-testid="tab-board"]');
   await page.waitForSelector(`[data-card-id="${movedCardId}"]`);
   const afterReload = await page.textContent(`[data-card-id="${movedCardId}"] .card-title`);
   assert(afterReload.trim() === title, `刷新后标题丢失：${afterReload}`);
@@ -438,14 +431,18 @@ await checker.check('✎ 修改标题 → 保存后刷新仍然生效', async ()
 });
 
 await checker.check('⚙ 跳转到该卡片绑定的节点参数', async () => {
+  await page.click('[data-testid="side-tab-ai"]');
   await page.locator(`[data-card-id="${visionCard.id}"] .card-tool[aria-label="节点参数"]`).click();
   await page.waitForSelector('[data-testid="param-form"]');
   const info = await page.evaluate(() => ({
     active: document.querySelector('[data-testid="side-tab-params"]').className.includes('is-active'),
     node: document.querySelector('.panel-node-name')?.textContent ?? '',
+    selected: document.querySelector('[data-testid="param-node-select"]').value,
   }));
   assert(info.active, '右侧页签没有切到节点参数');
   assert(info.node.length > 0, '参数面板没有显示节点');
+  const bound = manifest.flows.flatMap((flow) => flow.nodes).find((node) => node.id === info.selected);
+  assert(bound?.displayName === info.node && JSON.stringify(visionCard).includes(`/live/nodes/${info.selected}/`), '下拉框未同步卡片绑定节点');
   return info;
 });
 
@@ -561,6 +558,7 @@ await checker.check('AI 规则指令 → 规则编排回执并新增卡片', asy
     const now = cardsOf((await boardState()).draft).map((card) => card.id);
     return now.length === before.length + 1 ? now : null;
   }, 20000);
+  await assertBoardFits(page);
   return { receipt: receipt.replace(/\s+/g, ' '), added: after.filter((id) => !before.includes(id)) };
 });
 
@@ -627,7 +625,7 @@ async function readProduction() {
   await page.waitForTimeout(500);
   return page.evaluate(() => ({
     chrome: document.querySelectorAll(
-      '[data-testid="topbar"], [data-testid="orchestration-page"], .tabs, .side, [data-testid="open-comm"], [data-testid="tab-board"]',
+      '[data-testid="topbar"], [data-testid="orchestration-page"], .side, [data-testid="open-comm"]',
     ).length,
     version: document.querySelector('[data-testid="prod-version"]')?.textContent.trim() ?? '',
     cards: [...document.querySelectorAll('[data-card-id]')].map((node) => node.dataset.cardId),
@@ -636,14 +634,23 @@ async function readProduction() {
   }));
 }
 
+async function gridPositions() {
+  return page.locator('[data-card-id]').evaluateAll((cards) =>
+    cards.map((card) => [card.dataset.cardId, card.style.gridColumn, card.style.gridRow]).sort(),
+  );
+}
+
 let prodShot = null;
 await checker.check('一键发布 → 自动进入生产监控且只有生产页面、3 秒刷新不抖动', async () => {
+  const positions = await gridPositions();
   const version = await publishAndWait();
   const published = cardsOf((await boardState()).published).map((card) => card.id);
   const info = await readProduction();
   assert(info.chrome === 0, `生产页残留 ${info.chrome} 个编排元素`);
   assert(info.version === `已发布 v${version}`, `版本显示不符：${info.version}`);
   assert(info.cards.length === published.length, `生产页卡片数 ${info.cards.length} ≠ 已发布 ${published.length}`);
+  assert(JSON.stringify(positions) === JSON.stringify(await gridPositions()), '发布后卡片行列或跨度改变');
+  await assertBoardFits(page, 'prod-board');
   assert(info.scrollHeight <= info.innerHeight + 1, `scrollHeight ${info.scrollHeight} > innerHeight ${info.innerHeight}`);
 
   const read = () =>
@@ -714,11 +721,13 @@ await checker.check('导入含未支持算子的配方 → 运行后 status=unsu
     flow.nodes.some((item) => item.id === unsupported.id),
   );
 
-  await page.click('[data-testid="tab-topology"]');
-  await page.waitForSelector('.topo-badge');
+  await page.click('[data-testid="side-tab-params"]');
+  await page.waitForSelector('[data-testid="board-reset"]:enabled');
+  await selectNode(unsupported.id);
+  await page.waitForSelector('.node-unsupported');
   const badge = await page.evaluate(() => ({
-    count: document.querySelectorAll('.topo-badge').length,
-    text: document.querySelector('.topo-badge').textContent.trim(),
+    count: document.querySelectorAll('.node-unsupported').length,
+    text: document.querySelector('.node-unsupported').textContent.trim(),
   }));
   assert(badge.text === '未支持算子', `徽标文案不符：${badge.text}`);
 
@@ -742,7 +751,6 @@ await checker.check('导入含未支持算子的配方 → 运行后 status=unsu
   const boundCard = cardsOf((await boardState()).draft).find((card) => JSON.stringify(card).includes(unsupported.id));
   let cardAlert = null;
   if (boundCard) {
-    await page.click('[data-testid="tab-board"]');
     await page.waitForSelector(`[data-card-id="${boundCard.id}"] [data-testid="card-unsupported"]`, { timeout: 20000 });
     cardAlert = await page.textContent(`[data-card-id="${boundCard.id}"] [data-testid="card-unsupported"]`);
     assert(cardAlert.includes('UNSUPPORTED_OPERATOR'), `卡片提示缺少错误码：${cardAlert}`);
@@ -766,9 +774,12 @@ await checker.check('导入含未支持算子的配方 → 运行后 status=unsu
 });
 
 await checker.check('恢复示例配方后重置画布并发布干净默认看板', async () => {
-  await page.click('[data-testid="tab-board"]');
-  await page.waitForSelector('[data-testid="board-reset"]');
+  await page.click('[data-testid="board-tidy"]');
+  await page.getByTestId('toast').filter({ hasText: '已自动整理' }).waitFor();
+  await assertBoardFits(page);
   await page.click('[data-testid="board-reset"]');
+  await page.getByTestId('toast').filter({ hasText: '已重置为默认看板' }).waitFor();
+  await assertBoardFits(page);
   await waitFor(async () => {
     const draftCards = cardsOf((await boardState()).draft);
     return draftCards.length === 11 ? draftCards.length : null;

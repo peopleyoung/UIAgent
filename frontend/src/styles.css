@@ -136,7 +136,8 @@ button:focus-visible {
 /* ---------- 编排页骨架 ---------- */
 
 .page {
-  height: 100dvh;
+  height: 100%;
+  min-height: 0;
   width: 100vw;
   overflow: hidden;
   display: flex;
@@ -198,36 +199,22 @@ button:focus-visible {
 
 .workspace {
   flex: 1;
+  height: 100%;
   min-height: 0;
+  overflow: hidden;
   display: flex;
 }
 
 .center {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
-.tabs {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
-  background: var(--panel);
-}
-
-.tab-buttons,
-.tab-tools {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.tab-buttons button.is-active,
 .side-tabs button.is-active {
   background: #1b4f82;
   border-color: var(--accent);
@@ -235,13 +222,10 @@ button:focus-visible {
 
 .center-body {
   flex: 1;
+  height: 100%;
   min-height: 0;
   overflow: hidden;
   position: relative;
-}
-
-.center-empty {
-  padding: 24px;
 }
 
 .side {
@@ -271,6 +255,8 @@ button:focus-visible {
 
 .board-tab {
   height: 100%;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -280,14 +266,23 @@ button:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  min-height: 42px;
+  padding: 6px 12px;
   border-bottom: 1px solid var(--line);
+}
+
+.board-toolbar > .muted {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .board-scroll {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
   padding: 10px;
 }
 
@@ -319,6 +314,43 @@ button:focus-visible {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--radius);
+}
+
+/* 两行高的编辑卡片在低视口内仍需同时展示读数和说明。 */
+.board-tab :is(.card-kpi, .card-lamp, .card-text, .card-action) {
+  container: edit-card / size;
+}
+
+@container edit-card (max-height: 100px) {
+  .board-tab .card-head {
+    padding-block: 2px;
+  }
+
+  .board-tab .card-body {
+    padding: 2px 8px;
+    gap: 4px;
+  }
+
+  .board-tab :is(.card-lamp, .card-kpi) .card-body {
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+
+  .board-tab .kpi-number,
+  .board-tab .lamp-text {
+    font-size: 18px;
+    line-height: 1;
+  }
+
+  .board-tab .action-button {
+    padding-block: 0;
+  }
+
+  .lamp-sub {
+    white-space: nowrap;
+  }
 }
 
 .card.is-dragging {
@@ -716,237 +748,12 @@ button:focus-visible {
   font-size: 14px;
 }
 
-/* ---------- 拓扑 ---------- */
-
-.topology {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-}
-
-.topology-toolbar {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line);
-}
-
-.topology-count {
-  color: var(--muted);
-}
-
-.topology-zoom {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.topology-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 12px;
-}
-
-.topology-fit {
-  position: relative;
-  overflow: hidden;
-}
-
-.topology-canvas {
-  position: relative;
-  transform-origin: 0 0;
-}
-
-.topology-edges {
-  position: absolute;
-  left: 0;
-  top: 0;
-  pointer-events: none;
-}
-
-.topo-edge {
-  fill: none;
-  stroke: #4d5f77;
-  stroke-width: 1.5;
-}
-
-.topo-edge.is-fallback {
-  stroke-dasharray: 7 4;
-  stroke: #7d8ea6;
-}
-
-.topo-edge.is-queue {
-  stroke: #a56bff;
-  stroke-dasharray: 3 3;
-}
-
-.topo-lane {
-  position: absolute;
-  left: 0;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.015);
-}
-
-.topo-lane-head {
-  position: absolute;
-  top: 0;
-  height: 24px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  overflow: hidden;
-  white-space: nowrap;
-}
-
-.topo-lane-name {
-  font-size: 15px;
-  font-weight: 600;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.topo-lane-count {
-  font-size: 15px;
-  color: var(--muted);
-  flex: 0 0 auto;
-}
-
-.topo-queue {
-  position: absolute;
-  padding: 0 6px;
-  border: 1px solid #a56bff;
-  border-radius: 5px;
-  background: rgba(165, 107, 255, 0.14);
-  color: #cbb2ff;
-  font-size: 13px;
-  line-height: 20px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.topo-node {
-  position: absolute;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 2px;
-  padding: 4px 8px;
-  text-align: left;
-  background: var(--panel-2);
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-  overflow: hidden;
-}
-
-.topo-node.is-selected {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent);
-}
-
-.topo-node.is-unsupported {
-  border-style: dashed;
-  border-color: var(--warn);
-}
-
-.topo-node-name {
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.2;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.topo-node-op {
-  font-size: 15px;
-  line-height: 1.2;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.topo-tcp {
-  border: 1px solid var(--ok);
-  border-radius: 4px;
-  color: var(--ok);
-  font-size: 11px;
-  padding: 0 4px;
-}
-
-.topo-tcp.is-node {
-  position: absolute;
-  right: 4px;
-  bottom: 4px;
-}
-
-.topo-node.has-tcp .topo-node-op,
-.topo-node.has-tcp .topo-badge {
-  padding-right: 30px;
-}
-
-.topo-badge {
+.node-unsupported {
   border: 1px solid var(--warn);
   border-radius: 4px;
   color: var(--warn);
   font-size: 11px;
   padding: 0 4px;
-}
-
-.topo-legend {
-  flex: 0 0 auto;
-  display: flex;
-  gap: 16px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 12px;
-  flex-wrap: wrap;
-}
-
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.legend-line {
-  display: inline-block;
-  width: 22px;
-  height: 0;
-  border-top: 2px solid #4d5f77;
-}
-
-.legend-line.is-fallback {
-  border-top-style: dashed;
-  border-top-color: #7d8ea6;
-}
-
-.legend-line.is-queue {
-  border-top-style: dotted;
-  border-top-color: #a56bff;
-}
-
-.legend-dot {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-}
-
-.legend-dot.is-tcp {
-  background: var(--ok);
-}
-
-.legend-dot.is-unsupported {
-  background: var(--warn);
 }
 
 /* ---------- 右侧面板 ---------- */
@@ -961,6 +768,20 @@ button:focus-visible {
   flex-direction: column;
   gap: 12px;
   padding: 12px;
+}
+
+.param-node-picker {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.param-node-picker select {
+  flex: 1;
 }
 
 .panel-node-head {

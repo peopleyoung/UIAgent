@@ -1,5 +1,5 @@
 // 补充实测：H3（未发布生产页 + 确认框 + 一键发布自动进生产）、H5（卡片未支持算子提示）、
-// M3（返回编排保留 tab / 选中节点 / 右侧页签 + 生产页订阅 board.published）、M4（✕ 删除 + ✎ 类型兼容换组件）。
+// M3（返回编排保留看板 / 选中节点 / 右侧页签 + 生产页订阅 board.published）、M4（✕ 删除 + ✎ 类型兼容换组件）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -131,6 +131,18 @@ const checker = new Checker('新功能实测');
 const browser = await launchBrowser();
 const { page, context, pageErrors, consoleErrors, badResponses } = await openPage(browser, base, viewport);
 
+async function selectNode(nodeId) {
+  await page.click('[data-testid="side-tab-params"]');
+  await page.waitForFunction(
+    (id) => [...(document.querySelector('[data-testid="param-node-select"]')?.options ?? [])].some((option) => option.value === id),
+    nodeId,
+    { timeout: 30000 },
+  );
+  const selector = page.getByTestId('param-node-select');
+  if (await selector.inputValue() === nodeId) await selector.selectOption('');
+  await page.selectOption('[data-testid="param-node-select"]', nodeId);
+}
+
 let dialogAction = 'accept';
 const dialogs = [];
 page.on('dialog', async (dialog) => {
@@ -141,7 +153,6 @@ page.on('dialog', async (dialog) => {
 
 // ---------------------------------------------------------------- M4 ✕ 删除
 await checker.check('M4：卡片 ✕ 删除 → 草稿少一张且 root.children 不再引用', async () => {
-  await page.click('[data-testid="tab-board"]');
   await page.waitForSelector('[data-card-id]', { timeout: 15000 });
   const before = cardsOf((await boardState()).draft);
   const target = before[before.length - 1];
@@ -203,26 +214,28 @@ await checker.check('M4：✎ 选不兼容端口 → 提示换组件 → 保存�
 });
 
 // ---------------------------------------------------------------- M3 上下文保留
-await checker.check('M3：进生产再返回 → 拓扑页签 / 选中节点 / 右侧页签都还在', async () => {
-  await page.click('[data-testid="tab-topology"]');
-  await page.locator('.topo-node', { hasText: '二值化' }).first().click();
+await checker.check('M3：进生产再返回 → 看板 / 选中节点 / 右侧页签都还在', async () => {
+  const manifest = (await api('/api/v1/manifest')).body;
+  const node = manifest.flows.flatMap((flow) => flow.nodes).find((item) => item.opId === 'indusmind.binarization');
+  assert(node, '示例配方中没有二值化节点');
+  await selectNode(node.id);
+  const nodeId = node.id;
   await page.click('[data-testid="side-tab-ai"]');
-  const nodeId = await page.getAttribute('.topo-node.is-selected', 'data-node-id');
 
   await page.click('[data-testid="production-button"]');
   await page.waitForSelector('[data-testid="production-page"]', { timeout: 15000 });
   await page.click('[data-testid="prod-back"]');
   await page.waitForSelector('[data-testid="orchestration-page"]', { timeout: 15000 });
-  await page.waitForSelector('.topo-node', { timeout: 15000 });
-  await waitFor(async () => (await page.locator('.topo-node.is-selected').count()) > 0, 10000);
+  await page.waitForSelector('[data-testid="board-scroll"] [data-card-id]', { timeout: 15000 });
 
   const info = await page.evaluate(() => ({
-    tab: document.querySelector('[data-testid="tab-topology"]').className.includes('is-active'),
+    board: Boolean(document.querySelector('[data-testid="board-scroll"]')),
     right: document.querySelector('[data-testid="side-tab-ai"]').className.includes('is-active'),
-    selected: document.querySelector('.topo-node.is-selected')?.dataset.nodeId ?? null,
   }));
-  assert(info.tab, '返回后中央页签不是拓扑');
+  assert(info.board, '返回后没有直接显示看板');
   assert(info.right, '返回后右侧页签不是 AI 编排');
+  await page.click('[data-testid="side-tab-params"]');
+  info.selected = await page.inputValue('[data-testid="param-node-select"]');
   assert(info.selected === nodeId, `选中节点丢失：${info.selected} ≠ ${nodeId}`);
   shots.context = await shot(page, 'nf-m3-context.png');
   return { nodeId, ...info };
@@ -249,9 +262,10 @@ await checker.check('H5：外部写入草稿经 WS 同步到页面后卡片提�
   );
   assert(flow, `找不到包含节点 ${probeNodeId} 的流程`);
   // 页面侧清单也要刷新到位（导入会触发整页重载），否则后面的外部同步无从判断。
-  await page.click('[data-testid="tab-topology"]');
-  await page.waitForSelector(`[data-node-id="${probeNodeId}"] .topo-badge`, { timeout: 20000 });
-  await page.click('[data-testid="tab-board"]');
+  await page.click('[data-testid="side-tab-params"]');
+  await page.waitForSelector('[data-testid="board-reset"]:enabled');
+  await selectNode(probeNodeId);
+  await page.waitForSelector('.panel-node-head .node-unsupported', { timeout: 20000 });
 
   // 未支持算子没有任何端口，无法从参数面板「加到看板」；这里用外部 API 写一张只绑定 meta/status 的探针卡片。
   // 页面不刷新：草稿变化只能靠 board.draft.updated 事件同步过来。
@@ -323,10 +337,8 @@ await checker.check('H5：真实 UI 加卡 → 节点变成未支持算子后卡
   const target = flow.nodes.find((item) => (item.outputPorts ?? []).length > 0);
   assert(target, '示例配方里没有带输出端口的节点');
 
-  await page.click('[data-testid="tab-topology"]');
-  await page.click(`[data-node-id="${target.id}"]`);
-  await page.click('[data-testid="side-tab-params"]');
-  await page.waitForSelector('[data-testid="ports-outputs"]');
+  await selectNode(target.id);
+  await page.locator('[data-testid="ports-outputs"] .port-add').first().waitFor({ state: 'visible', timeout: 20000 });
   const before = cardsOf((await boardState()).draft);
   await page.locator('[data-testid="ports-outputs"] .port-add').first().click();
   const after = await waitFor(async () => {

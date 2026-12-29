@@ -38,7 +38,7 @@ export function useBoardEdit(): BoardEditApi | null {
   return useContext(BoardEditContext);
 }
 
-/** 行高覆盖：编排页传 null（用组件属性），生产页按可用高度算出行高。 */
+/** 编排和生产画布按可用高度覆盖行高，未提供时使用网格声明值。 */
 export const BoardRowHeightContext = createContext<number | null>(null);
 
 export interface BoardMetrics {

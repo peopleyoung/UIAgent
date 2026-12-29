@@ -20,14 +20,13 @@ import { BoardSurface } from '../a2ui/boardSurface';
 import { schemeGeneration, subscribeSchemeChange } from '../realtime/schemeEpoch';
 import { useRealtime } from '../realtime/useRealtime';
 import { useToast } from '../ui/toast';
-import type { CenterTab, ProductionSeed, RightTab } from '../App';
+import type { ProductionSeed, RightTab } from '../App';
 import { AiPanel } from './AiPanel';
 import { BoardTab } from './BoardTab';
 import { CardEditorModal } from './CardEditorModal';
 import { CommDrawer } from './CommDrawer';
 import { ParamPanel } from './ParamPanel';
 import { TopBar } from './TopBar';
-import { TopologyView } from './TopologyView';
 import {
   buildCardForPort,
   nodeIdOfCard,
@@ -39,8 +38,6 @@ import {
 } from './boardModel';
 
 export interface OrchestrationPageProps {
-  tab: CenterTab;
-  onTabChange: (tab: CenterTab) => void;
   rightTab: RightTab;
   onRightTabChange: (tab: RightTab) => void;
   selectedNodeId: string | null;
@@ -75,8 +72,6 @@ function publishNote(): string {
 }
 
 export function OrchestrationPage({
-  tab,
-  onTabChange,
   rightTab,
   onRightTabChange,
   selectedNodeId,
@@ -565,10 +560,9 @@ export function OrchestrationPage({
       const current = draftRef.current;
       if (!node || !current) return;
       const card = buildCardForPort(node, direction, port, current.components);
-      const ok = await persistComponents(withCard(current.components, card), `已添加到看板：${card.id}`);
-      if (ok) onTabChange('board');
+      await persistComponents(withCard(current.components, card), `已添加到看板：${card.id}`);
     },
-    [manifest, onTabChange, persistComponents],
+    [manifest, persistComponents],
   );
 
   const editPortOnCanvas = useCallback(
@@ -581,18 +575,16 @@ export function OrchestrationPage({
         return reference?.nodeId === nodeId && reference.direction === direction && reference.portId === port.id;
       });
       if (existing) {
-        onTabChange('board');
         setEditorCardId(existing.id);
         return;
       }
       const card = buildCardForPort(node, direction, port, current.components);
       const ok = await persistComponents(withCard(current.components, card), `已添加到看板：${card.id}`);
       if (ok) {
-        onTabChange('board');
         setEditorCardId(card.id);
       }
     },
-    [manifest, onTabChange, persistComponents],
+    [manifest, persistComponents],
   );
 
   const openEditor = useCallback((cardId: string) => setEditorCardId(cardId), []);
@@ -692,51 +684,20 @@ export function OrchestrationPage({
 
       <div className="workspace">
         <main className="center">
-          <div className="tabs">
-            <div className="tab-buttons">
-              <button
-                type="button"
-                className={tab === 'board' ? 'is-active' : ''}
-                onClick={() => onTabChange('board')}
-                data-testid="tab-board"
-              >
-                可视化看板
-              </button>
-              <button
-                type="button"
-                className={tab === 'topology' ? 'is-active' : ''}
-                onClick={() => onTabChange('topology')}
-                data-testid="tab-topology"
-              >
-                流程拓扑预览
-              </button>
-            </div>
-            <div className="tab-tools">
-              {tab === 'board' ? null : <span className="muted">已注册 {operatorCount} 个算子</span>}
-              <button type="button" onClick={() => setDrawerOpen(true)} data-testid="open-comm">
-                队列与通信
-              </button>
-            </div>
-          </div>
-
           <div className="center-body">
-            {tab === 'board' ? (
-              <BoardTab
-                surface={surface}
-                draft={draft}
-                busy={busy}
-                onCommitLayout={commitLayout}
-                onOpenEditor={openEditor}
-                onJumpToNode={jumpToNodeOfCard}
-                onRemoveCard={removeCard}
-                onTidy={tidy}
-                onReset={() => void resetBoard()}
-              />
-            ) : manifest ? (
-              <TopologyView manifest={manifest} selectedNodeId={selectedNodeId} onSelectNode={onSelectedNodeChange} />
-            ) : (
-              <div className="muted center-empty">正在读取拓扑…</div>
-            )}
+            <BoardTab
+              surface={surface}
+              draft={draft}
+              busy={busy}
+              operatorCount={operatorCount}
+              onOpenComm={() => setDrawerOpen(true)}
+              onCommitLayout={commitLayout}
+              onOpenEditor={openEditor}
+              onJumpToNode={jumpToNodeOfCard}
+              onRemoveCard={removeCard}
+              onTidy={tidy}
+              onReset={() => void resetBoard()}
+            />
           </div>
         </main>
 
@@ -765,6 +726,7 @@ export function OrchestrationPage({
               <ParamPanel
                 nodeId={selectedNodeId}
                 manifest={manifest}
+                onSelectNode={onSelectedNodeChange}
                 onAddPortToBoard={(nodeId, direction, port) => void addPortToBoard(nodeId, direction, port)}
                 onEditPortOnCanvas={(nodeId, direction, port) => void editPortOnCanvas(nodeId, direction, port)}
                 onChanged={() => void refreshManifest()}
