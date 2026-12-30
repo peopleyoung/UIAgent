@@ -1,0 +1,71 @@
+scripts:
+  setup: |
+    set -eu
+
+    repo_root="$(pwd)"
+
+    node_major="$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || printf '0')"
+    case "$node_major" in
+      ''|*[!0-9]*) node_major=0 ;;
+    esac
+    npm_usable=0
+    if [ "$node_major" -ge 22 ] && npm --version >/dev/null 2>&1; then
+      npm_usable=1
+    fi
+    if [ "$npm_usable" -ne 1 ]; then
+      selected_node_bin=""
+      selected_node_version=""
+      for candidate_bin in "${HOME:-}"/.nvm/versions/node/v22*/bin; do
+        [ -d "$candidate_bin" ] || continue
+        [ -x "$candidate_bin/node" ] && [ -x "$candidate_bin/npm" ] || continue
+        PATH="$candidate_bin:$PATH" "$candidate_bin/npm" --version >/dev/null 2>&1 || continue
+        candidate_version="$("$candidate_bin/node" -p 'process.versions.node' 2>/dev/null || true)"
+        candidate_major="${candidate_version%%.*}"
+        case "$candidate_major" in
+          ''|*[!0-9]*) continue ;;
+        esac
+        [ "$candidate_major" -ge 22 ] || continue
+        if [ -z "$selected_node_version" ] || [ "$(printf '%s\n%s\n' "$selected_node_version" "$candidate_version" | sort -V | tail -n 1)" = "$candidate_version" ]; then
+          selected_node_bin="$candidate_bin"
+          selected_node_version="$candidate_version"
+        fi
+      done
+      if [ -z "$selected_node_bin" ]; then
+        echo "Node.js 22+ with npm is required, but no usable version was found in ${HOME:-}/.nvm/versions/node/v22*/bin" >&2
+        exit 1
+      fi
+      PATH="$selected_node_bin:$PATH"
+      export PATH
+    fi
+
+    node_major="$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || printf '0')"
+    case "$node_major" in
+      ''|*[!0-9]*) node_major=0 ;;
+    esac
+    if [ "$node_major" -lt 22 ] || ! npm --version >/dev/null 2>&1; then
+      echo "Node.js 22+ and a working npm are required for frontend setup" >&2
+      exit 1
+    fi
+
+    cd "$repo_root/frontend"
+    npm ci --prefer-offline
+
+    cd "$repo_root/backend"
+    uv_bin="${HOME:-}/.local/bin/uv"
+    if [ ! -x "$uv_bin" ]; then
+      uv_bin="$(command -v uv || true)"
+    fi
+    if [ -z "$uv_bin" ] || [ ! -x "$uv_bin" ]; then
+      echo "uv is required to create the Python 3.12 backend environment" >&2
+      exit 127
+    fi
+
+    venv_python_version=""
+    if [ -x .venv/bin/python ]; then
+      venv_python_version="$(.venv/bin/python -c 'import sys; print("{}.{}".format(sys.version_info[0], sys.version_info[1]))' 2>/dev/null || true)"
+    fi
+    if [ "$venv_python_version" != "3.12" ]; then
+      "$uv_bin" venv --clear --python 3.12 .venv
+    fi
+    "$uv_bin" pip install --python .venv/bin/python -e '.[dev]'
+    .venv/bin/python -c 'import sys; assert sys.version_info[:2] == (3, 12), f"expected Python 3.12, got {sys.version}"'
